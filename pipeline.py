@@ -54,8 +54,8 @@ from enum import Enum
 import numpy as np
 import sounddevice as sd
 
-from config import FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE, AppConfig
-from engines import SileroVAD, SpeechToText, TextToSpeech, Translator, LLMPostProcessor
+from config import FRAME_MS, FRAME_SAMPLES, GLOSSARY_PATH, SAMPLE_RATE, AppConfig
+from engines import SileroVAD, SpeechToText, TextToSpeech, Translator, Glossary
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +71,10 @@ class TurnEvent:
     kind: TurnEventKind
     turn_id: int
     audio: np.ndarray | None = None
+    # Momento en que el evento entro en turn_q. La diferencia con el
+    # instante en que se atiende es el jitter: cuanto espero por estar el
+    # pipeline ocupado.
+    queued_at: float = 0.0
     # "out" = ES->EN (mic->cable), "in" = EN->ES (loopback->audifonos).
     # El Endpointer que genera el evento no conoce su propia direccion; quien
     # lo pone en la cola compartida (_vad_loop) se la asigna.
@@ -91,6 +95,13 @@ class TurnTiming:
     mt_ms: float = 0.0
     tts_first_chunk_ms: float = 0.0
     total_to_audio_ms: float = 0.0
+    # Jitter: lo que el evento espero en turn_q antes de ser atendido. Sube
+    # cuando el turno anterior sigue en curso o cuando ambas direcciones
+    # compiten. No se ve en TOTAL porque TOTAL arranca en el commit.
+    queue_wait_ms: float = 0.0
+    # Render: latencia del buffer de salida. No la "esperas", pero el sonido
+    # sale del altavoz esto mas tarde que el primer chunk escrito.
+    render_ms: float = 0.0
     speculative: bool = False
     source_text: str = ""
     target_text: str = ""
@@ -243,8 +254,8 @@ class DirectionEngines:
     gate_enabled: bool = True
     # Si False, esta direccion solo imprime subtitulos (sin sintetizar audio).
     speak_enabled: bool = True
-    # Post-procesador LLM opcional para corregir terminología técnica.
-    llm_post: LLMPostProcessor | None = None
+    # Protege nombres propios y terminos tecnicos del traductor.
+    glossary: Glossary | None = None
     # Stream de salida persistente. Abrir un OutputStream WASAPI cuesta
     # decenas de ms y antes ocurria DENTRO del camino critico, una vez por
     # turno. Se abre perezosamente en el primer _speak (para entonces
@@ -266,6 +277,19 @@ class TranslationPipeline:
         print("Cargando modelos...")
         t0 = time.perf_counter()
 
+        # El glosario se construye ANTES que los motores: sus terminos
+        # siembran el prompt del STT. Corregir la transcripcion en origen es
+        # lo unico que arregla "SPFx" -> "PFA X"; el glosario por si solo
+        # llega tarde, cuando el termino ya se perdio.
+        glosario = Glossary(path=GLOSSARY_PATH)
+        prompt = glosario.as_prompt(cfg.stt.max_prompt_chars) if cfg.stt.use_prompt else None
+        if prompt:
+            cfg.stt.initial_prompt = prompt
+            cfg.stt_in.initial_prompt = prompt
+            # print y no log.info: cambia lo que el STT produce, asi que
+            # el usuario tiene que verlo sin tener que pedir --verbose.
+            print(f"Prompt de vocabulario para el STT: {prompt}")
+
         gate_out = threading.Event()
         gate_out.set()
         self.raw_qs: dict[str, queue.Queue] = {"out": queue.Queue(maxsize=200)}
@@ -279,7 +303,7 @@ class TranslationPipeline:
                 output_device=None,  # se fija en run()
                 gate=gate_out,
                 gate_enabled=cfg.routing.half_duplex,
-                llm_post=LLMPostProcessor(),
+                glossary=glosario,
             )
         }
         self.endpointers: dict[str, Endpointer] = {
@@ -303,6 +327,9 @@ class TranslationPipeline:
                 gate_enabled=True,  # necesidad, no preferencia: ver docstring del modulo
                 speak_enabled=tts_in is not None,
             )
+            # El glosario tambien protege la direccion entrante: los nombres
+            # de producto no se traducen en ningun sentido.
+            self.directions["in"].glossary = glosario
             self.endpointers["in"] = Endpointer(cfg.vad, SileroVAD(cfg.vad, SAMPLE_RATE))
 
         print(f"Modelos cargados en {time.perf_counter() - t0:.1f}s. Calentando...")
@@ -310,8 +337,8 @@ class TranslationPipeline:
             eng.stt.warmup()
             if eng.tts is not None:
                 eng.tts.warmup()
-            if eng.llm_post is not None:
-                eng.llm_post.warmup()
+            if eng.glossary is not None:
+                eng.glossary.warmup()
         print("Listo.\n")
 
     # -- captura --------------------------------------------------------
@@ -353,6 +380,7 @@ class TranslationPipeline:
             event = endpointer.push(frame)
             if event is not None:
                 event.direction = direction
+                event.queued_at = time.perf_counter()
                 try:
                     self.turn_q.put_nowait(event)
                 except queue.Full:
@@ -414,6 +442,8 @@ class TranslationPipeline:
         timing = TurnTiming(
             direction=event.direction, audio_seconds=len(event.audio) / SAMPLE_RATE
         )
+        if event.queued_at:
+            timing.queue_wait_ms = (t_commit - event.queued_at) * 1000
 
         pending = self._pending.pop(event.direction, None)
 
@@ -451,19 +481,21 @@ class TranslationPipeline:
         timing.source_text = source
         print(f"{eng.label_source}  {source}")
 
-        # Proteger términos técnicos con placeholders ANTES del MT
-        if eng.llm_post is not None:
-            source = eng.llm_post._protect(source)
+        # Proteger terminos tecnicos ANTES del MT. El mapa vive en esta
+        # llamada: no se guarda en el objeto, que es compartido entre turnos.
+        protected, terms = (
+            eng.glossary.protect(source) if eng.glossary is not None else (source, {})
+        )
 
         t = time.perf_counter()
-        target = eng.mt.translate(source)
+        target = eng.mt.translate(protected)
         timing.mt_ms = (time.perf_counter() - t) * 1000
         if not target:
             return
 
-        # Restaurar placeholders tras MT
-        if eng.llm_post is not None:
-            target = eng.llm_post.post_process(target)
+        # Restaurar los terminos protegidos tras el MT
+        if eng.glossary is not None:
+            target = eng.glossary.restore(target, terms)
 
         timing.target_text = target
         print(f"{eng.label_target}  {target}")
@@ -481,15 +513,88 @@ class TranslationPipeline:
         la version anterior ese costo caia en cada turno, dentro del camino
         critico que mide `tts_first_chunk_ms`."""
         if eng.stream is None:
-            eng.stream = sd.OutputStream(
-                samplerate=eng.tts.sample_rate,
-                channels=1,
-                dtype="int16",
-                device=eng.output_device,
-                blocksize=0,
-            )
+            eng.stream = self._open_stream(eng)
             eng.stream.start()
         return eng.stream
+
+    def _open_stream(self, eng: DirectionEngines) -> sd.OutputStream:
+        """Abre la salida pidiendo la menor latencia que el dispositivo acepte.
+
+        WASAPI da 25 ms donde MME da 183, pero rechaza los 22050 Hz de Piper
+        salvo que se le pida conversion automatica. Se intenta con ella y, si
+        el dispositivo no es WASAPI o la rechaza, se reintenta sin nada
+        especial: preferimos una salida algo mas lenta a no tener salida.
+        """
+        base = dict(
+            samplerate=eng.tts.sample_rate,
+            channels=1,
+            dtype="int16",
+            device=eng.output_device,
+            blocksize=0,
+            latency=self.cfg.routing.output_latency,
+        )
+        if self._is_wasapi(eng.output_device):
+            try:
+                return sd.OutputStream(
+                    **base, extra_settings=sd.WasapiSettings(auto_convert=True)
+                )
+            except Exception:
+                log.debug("WASAPI con auto_convert fallo; reintento sin el",
+                          exc_info=True)
+        try:
+            return sd.OutputStream(**base)
+        except Exception:
+            log.warning(
+                "El dispositivo rechazo latency=%r; uso la del sistema",
+                self.cfg.routing.output_latency,
+            )
+            base.pop("latency")
+            return sd.OutputStream(**base)
+
+    def _open_input_stream(self, device) -> sd.InputStream:
+        """Abre la captura del microfono.
+
+        Silero VAD exige 16 kHz exactos y frames de 512 muestras, pero WASAPI
+        solo acepta la frecuencia nativa del dispositivo (48 kHz aqui). Sin
+        auto_convert, pedir 16 kHz sobre un dispositivo WASAPI revienta con
+        'Invalid sample rate'. Misma solucion que en la salida, y la misma
+        cadena de reintentos: nunca dejar al usuario sin microfono por querer
+        afinar la latencia.
+        """
+        base = dict(
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype="float32",
+            blocksize=FRAME_SAMPLES,
+            device=device,
+            callback=self._on_audio,
+        )
+        intentos = []
+        if self._is_wasapi(device, want_input=True):
+            intentos.append(
+                dict(base, latency=self.cfg.routing.output_latency,
+                     extra_settings=sd.WasapiSettings(auto_convert=True))
+            )
+        intentos.append(dict(base, latency=self.cfg.routing.output_latency))
+        intentos.append(base)
+
+        for i, kwargs in enumerate(intentos):
+            try:
+                return sd.InputStream(**kwargs)
+            except Exception:
+                if i == len(intentos) - 1:
+                    raise
+                log.debug("Intento %d de abrir el microfono fallo", i, exc_info=True)
+        raise RuntimeError("inalcanzable")
+
+    @staticmethod
+    def _is_wasapi(device, want_input: bool = False) -> bool:
+        try:
+            if device is None:
+                device = sd.default.device[0 if want_input else 1]
+            return "WASAPI" in sd.query_hostapis(sd.query_devices(device)["hostapi"])["name"]
+        except Exception:
+            return False
 
     def _close_stream(self, eng: DirectionEngines) -> None:
         stream, eng.stream = eng.stream, None
@@ -515,6 +620,7 @@ class TranslationPipeline:
 
         try:
             stream = self._output_stream(eng)
+            timing.render_ms = stream.latency * 1000
             first = True
             for chunk in eng.tts.stream(text):
                 if first:
@@ -592,14 +698,7 @@ class TranslationPipeline:
         if loopback is not None:
             loopback.start()
 
-        with sd.InputStream(
-            samplerate=SAMPLE_RATE,
-            channels=1,
-            dtype="float32",
-            blocksize=FRAME_SAMPLES,
-            device=input_device,
-            callback=self._on_audio,
-        ):
+        with self._open_input_stream(input_device):
             mode = "especulativo" if self.cfg.vad.speculative else "clasico"
             extra = " + EN->ES (loopback)" if self.incoming_enabled else ""
             print(f"Escuchando en modo {mode}{extra}. Habla en español. Ctrl+C para salir.\n")
@@ -641,6 +740,44 @@ class TranslationPipeline:
             f"{self.cfg.vad.hard_silence_ms} ms de silencio que el VAD espera\n"
             "  para confirmar el fin de frase."
         )
+        self._print_video_delay()
+
+    def _print_video_delay(self) -> None:
+        """Retardo que habria que aplicar al VIDEO para que cuadre el lip-sync.
+
+        Si algun dia emites video junto a la voz traducida, el video va en
+        tiempo real y la voz llega tarde. La solucion no es acelerar el audio
+        sino RETRASAR el video la misma cantidad:
+
+            retardo_video = latencia_E2E_del_audio
+
+        Esta funcion solo calcula la cifra a partir de lo medido de verdad en
+        esta sesion. El buffer de fotogramas en si no existe aqui: este
+        pipeline no toca video. Para OBS, es el valor del filtro "Retardo de
+        video (async)" sobre tu fuente de camara.
+        """
+        rows = [t for t in self.timings if t.direction == "out"]
+        if not rows:
+            return
+
+        def p90(attr: str) -> float:
+            vals = sorted(getattr(t, attr) for t in rows)
+            return vals[min(int(0.9 * len(vals)), len(vals) - 1)]
+
+        # E2E percibido = silencio que espera el VAD + lo que tarda el
+        # pipeline + lo que el buffer de salida retiene. Se usa p90 y no la
+        # media: si ajustas al caso medio, el 10% peor queda desincronizado,
+        # y de-sincronizar es mas visible que un retardo algo mayor.
+        e2e = self.cfg.vad.hard_silence_ms + p90("total_to_audio_ms") + p90("render_ms")
+        print(
+            f"\n  Retardo de video para lip-sync (si emites video):\n"
+            f"    {e2e:.0f} ms   = {self.cfg.vad.hard_silence_ms} ms silencio VAD"
+            f" + {p90('total_to_audio_ms'):.0f} ms pipeline (p90)"
+            f" + {p90('render_ms'):.0f} ms render\n"
+            f"    En OBS: filtro 'Retardo de video (async)' sobre la camara.\n"
+            f"    A 30 fps son {e2e * 30 / 1000:.0f} fotogramas; a 60 fps, "
+            f"{e2e * 60 / 1000:.0f}."
+        )
 
     def _print_stats(self, rows: list[TurnTiming]) -> None:
         n = len(rows)
@@ -655,11 +792,13 @@ class TranslationPipeline:
         hits = sum(1 for t in rows if t.speculative)
 
         for label, attr in (
-            ("STT esperado", "stt_wait_ms"),
-            ("STT real    ", "stt_total_ms"),
-            ("MT          ", "mt_ms"),
-            ("TTS         ", "tts_first_chunk_ms"),
-            ("TOTAL       ", "total_to_audio_ms"),
+            ("Jitter (cola)", "queue_wait_ms"),
+            ("STT esperado ", "stt_wait_ms"),
+            ("STT real     ", "stt_total_ms"),
+            ("MT           ", "mt_ms"),
+            ("TTS          ", "tts_first_chunk_ms"),
+            ("Render       ", "render_ms"),
+            ("TOTAL        ", "total_to_audio_ms"),
         ):
             print(f"  {label}  media {avg(attr):6.0f} ms   p90 {p90(attr):6.0f} ms")
 

@@ -14,6 +14,12 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
 
+# Glosario de terminos que el traductor NO debe traducir (nombres de
+# producto, siglas). Opcional: si no existe se usa la lista por defecto de
+# engines.Glossary. Formato: una entrada por linea, "origen => destino" para
+# normalizar la forma, "#" para comentarios.
+GLOSSARY_PATH = BASE_DIR / "glossary.txt"
+
 # --- Audio -----------------------------------------------------------------
 # Silero VAD v5 exige exactamente 512 muestras por frame a 16 kHz.
 SAMPLE_RATE = 16_000
@@ -102,6 +108,21 @@ class STTConfig:
     # Carpeta de cache de faster-whisper. None = cache global de HuggingFace.
     download_root: Path | None = None
 
+    # [TUNE] Vocabulario de dominio sugerido al decoder. Whisper tiende a
+    # producir los terminos del prompt cuando el audio se les parece. Sin
+    # esto, "SPFx" sale transcrito como "PFA X" y el glosario NO puede
+    # arreglarlo: solo protege terminos que el STT ya escribio bien.
+    # Se rellena solo desde glossary.txt; None lo desactiva.
+    initial_prompt: str | None = None
+    # [TUNE] Desactivado por defecto: el coste en latencia esta MEDIDO
+    # (+130 ms en una frase larga) y el beneficio NO esta demostrado con voz
+    # real -- el banco sintetico no sirve aqui, porque Piper tampoco sabe
+    # pronunciar "SPFx". Activalo con --stt-prompt y compara con tu voz.
+    use_prompt: bool = False
+    # Tope de caracteres del prompt. Uno largo se come contexto del decoder y
+    # aumenta el riesgo de que alucine terminos que nadie dijo.
+    max_prompt_chars: int = 200
+
     # --- Anti-alucinacion ---------------------------------------------------
     # Whisper entra en bucles repitiendo una palabra cuando le llega audio sin
     # voz clara (ruido de fondo, ventilador, musica). Tres defensas, de mas
@@ -161,6 +182,17 @@ class RoutingConfig:
     half_duplex: bool = True
     # Margen extra de mute antes y despues de reproducir.
     gate_margin_ms: int = 200
+
+    # [TUNE] Latencia pedida al buffer de salida: "low" | "high".
+    # Medido en este equipo, con la voz Piper a 22050 Hz:
+    #     MME          high  183 ms   <- lo que se usaba por defecto
+    #     MME          low    91 ms
+    #     DirectSound  low   120 ms
+    #     WASAPI       low    25 ms
+    # Es latencia REAL: el sonido sale del altavoz ese tiempo despues de que
+    # el pipeline escriba el primer chunk. Bajarla acerca el limite de
+    # underrun (cortes); si oyes chasquidos, pon "high".
+    output_latency: str = "low"
 
     # --- Direccion entrante EN->ES (opcional, solo modo 'call') -----------
     # Indice o subcadena del dispositivo de captura LOOPBACK (WASAPI) donde

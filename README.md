@@ -1,45 +1,58 @@
-# PoC — traductor de voz ES↔EN (Windows, CPU)
+# Traductor de voz ES↔EN — local, CPU, Windows
 
-Pipeline de salida completo: tu voz en español entra por el micrófono, sale en
-inglés por el cable virtual (videollamada) o por los parlantes (presencial).
-Instrumentado para que midas latencias reales en tu máquina.
+Tu voz en español entra por el micrófono y sale en inglés por el cable virtual
+(videollamada) o por los parlantes (presencial). Todo corre en local: sin
+nube, sin claves de API, sin coste por minuto y sin conexión.
 
-En modo `call` además es **opcionalmente bidireccional**: si le das
-`--loopback`, captura lo que el otro participante dice en inglés (el audio
-que Zoom/Meet reproduce en tus audífonos) y te lo traduce a español —
-subtítulos en consola y/o voz, a elección. Ver sección 4.1.
+Opcionalmente **bidireccional**: con `--loopback` captura lo que dice el otro
+participante y te lo traduce al español, en subtítulos y/o voz.
+
+## Latencia medida
+
+En un **i7-8550U** (4 núcleos, 15 W), modelo `base`, salida WASAPI:
+
+| Etapa | media | p90 |
+|---|---|---|
+| Jitter (cola) | 0 ms | 0 ms |
+| STT esperado | 571 ms | 852 ms |
+| STT real | 825 ms | 1110 ms |
+| MT | 37 ms | 70 ms |
+| TTS | 107 ms | 205 ms |
+| Render | 25 ms | 25 ms |
+| **TOTAL** | **716 ms** | **939 ms** |
+
+Percibido = `TOTAL` + los 320 ms que el VAD espera para confirmar el fin de
+frase ≈ **1,0 s**. Con `--model tiny` baja a ~0,8 s, a costa de transcribir
+bastante peor.
+
+`STT esperado` es lo que **bloqueas**; `STT real` lo que costó el modelo. La
+diferencia es lo que ahorra la especulación (§4).
 
 ## 1. Instalar VB-CABLE
 
-Descarga [VB-CABLE](https://vb-audio.com/Cable/) → descomprime → clic derecho en
-`VBCABLE_Setup_x64.exe` → **Ejecutar como administrador** → reinicia.
-
-Te aparecen dos dispositivos nuevos:
+Solo para videollamada. Descarga [VB-CABLE](https://vb-audio.com/Cable/) →
+descomprime → clic derecho en `VBCABLE_Setup_x64.exe` → **Ejecutar como
+administrador** → reinicia.
 
 | Dispositivo | Qué es | Quién lo usa |
 |---|---|---|
 | `CABLE Input` | reproducción | tu app escribe el TTS aquí |
-| `CABLE Output` | grabación | Zoom/Meet lo selecciona como micrófono |
+| `CABLE Output` | grabación | Zoom/Meet lo elige como micrófono |
 
 ## 2. Entorno
 
-Python 3.10–3.12 (3.13 todavía tiene huecos de wheels en este stack).
+Python 3.10–3.12 (3.13 aún tiene huecos de wheels en este stack).
 
 ```powershell
-cd traductor-poc
-python -m venv .venv
-.venv\Scripts\activate
+python -m venv venv
+venv\Scripts\activate
 pip install -r requirements.txt
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 python setup_models.py
 ```
 
-`torch` solo hace falta para convertir Opus-MT a CTranslate2. Después del setup
-puedes hacer `pip uninstall torch` y el pipeline sigue corriendo.
-
-`requirements.txt` incluye `PyAudioWPatch`, necesario solo si vas a usar
-`--loopback` (dirección entrante EN→ES). Es Windows-only, así que si algún
-día corres esto en otro SO puedes quitarlo sin afectar ES→EN.
+`torch` solo hace falta para convertir Opus-MT a CTranslate2. Después del
+setup puedes hacer `pip uninstall torch` y el pipeline sigue corriendo.
 
 ## 3. Correr
 
@@ -47,146 +60,167 @@ día corres esto en otro SO puedes quitarlo sin afectar ES→EN.
 python main.py --list-devices
 ```
 
-Busca en la lista el nombre exacto de tu micrófono y del cable (y, si vas a
-usar la dirección entrante, el dispositivo loopback — aparece en su propia
-sección de la lista), y arranca:
+Un mismo altavoz aparece varias veces, una por API de audio. **Da el nombre,
+no el índice**: el programa prefiere WASAPI automáticamente, que es la que
+menos latencia tiene (25 ms frente a 183 ms de MME).
 
 ```powershell
+# Presencial: el inglés sale por los parlantes
+python main.py --mode inperson --input "Micrófono" --output "Altavoz"
+
 # Videollamada: el inglés va al cable, tú con audífonos
 python main.py --mode call --input "Micrófono" --output "CABLE Input"
 
-# Presencial: el inglés sale por los parlantes
-python main.py --mode inperson --output "Altavoces"
-
-# Videollamada bidireccional: además traduce lo que el otro dice
+# Videollamada bidireccional
 python main.py --mode call --input "Micrófono" --output "CABLE Input" ^
-    --loopback "Audífonos" --incoming-output "Audífonos"
+    --loopback "Altavoz" --incoming-output "Audífonos"
 ```
 
 En Zoom/Meet/Teams elige **`CABLE Output`** como micrófono.
 
+### Configuración recomendada
+
+```powershell
+python main.py --mode inperson --input "Micrófono" --output "Altavoz" ^
+    --model base --threads 3 --soft-silence 64 --silence 320 --vad-threshold 0.65
+```
+
+`--threads 3` importa: son 4 núcleos físicos y Whisper compite con el MT, el
+VAD y el TTS. Con `--threads 6` el STT costaba 1226 ms; con 3, 493 ms.
+
 ### 3.1 Dirección entrante (EN→ES, `--loopback`)
 
-Sin `--loopback` el comportamiento es idéntico al de siempre: una sola
-dirección ES→EN. Al darlo, se activa una segunda dirección que:
+Captura por WASAPI loopback lo que tu sistema reproduce —es decir, al otro
+participante—, lo transcribe, lo traduce e imprime subtítulos. Con TTS salvo
+que uses `--no-incoming-tts`.
 
-1. Captura, vía WASAPI loopback (PyAudioWPatch), el audio que tu sistema está
-   reproduciendo — es decir, lo que Zoom/Meet te manda del otro participante.
-2. Lo transcribe en inglés, lo traduce a español, e imprime subtítulos en
-   consola.
-3. Si no desactivaste `--no-incoming-tts`, además sintetiza esa traducción en
-   voz y la reproduce por `--incoming-output` (por defecto, tu salida de
-   audio del sistema).
+Ambas direcciones comparten un solo hilo de proceso y **un solo worker de
+STT**: nunca corren dos transcripciones a la vez. Si ambos hablan casi
+simultáneamente, una espera en vez de competir por núcleos.
 
-Ambas direcciones comparten un solo hilo de proceso y un solo worker de STT
-especulativo — nunca corren dos transcripciones a la vez, así que si ambos
-hablan casi simultáneamente, una espera a la otra en vez de competir por
-núcleos. Si notas que el CPU no da abasto, `--no-incoming-tts` te deja solo
-con subtítulos entrantes, que es bastante más liviano.
-
-**Sobre el eco:** si el TTS entrante suena por el mismo dispositivo que
-`--loopback` está escuchando (típicamente tus audífonos), tu propia
-traducción al español se autocapturaría como si fuera "lo que dijo el otro".
-Por eso, mientras ese TTS habla, la captura loopback se silencia sola
-(equivalente al gate que ya existía para el micrófono) — no hay nada que
-configurar, es automático.
+**Sobre el eco:** mientras el TTS entrante suena, la captura loopback se
+silencia sola. Es automático.
 
 ## 4. Turn-taking especulativo
 
-El endpointer clásico espera 400 ms de silencio antes de arrancar el STT. Ese
+El endpointer clásico espera todo el silencio antes de arrancar el STT. Ese
 tiempo es latencia pura. Aquí el turno se cierra en dos etapas:
 
 ```
-habla ──┬── 192 ms de silencio ──> SPECULATIVE: arranca el STT de fondo
-        │                          el turno sigue siendo reabrible
-        ├── habla sostenida ─────> REOPEN: descarta y sigue acumulando
-        └── 400 ms de silencio ──> COMMIT: usa el STT que ya viene en vuelo
+habla ──┬── soft_silence ──> SPECULATIVE: arranca el STT de fondo
+        │                    el turno sigue siendo reabrible
+        ├── habla sostenida ─> REOPEN: descarta y sigue acumulando
+        └── hard_silence ────> COMMIT: usa el STT que ya viene en vuelo
 ```
 
-Cuando llega el commit, el STT lleva ~208 ms de ventaja. Ese es el ahorro, y es
-gratis salvo cuando el turno se reabre: ahí se desperdicia una transcripción
-parcial. Por eso `min_speculative_ms` (no especular sobre fragmentos) y
-`max_speculations_per_turn` (acotar el desperdicio).
+El ahorro **no puede superar `hard_silence - soft_silence`**. Con 320/64 el
+techo son 256 ms y se alcanza el 100% de las veces. Bajar más `soft_silence`
+da 32 ms; subir `hard_silence` cuesta 1:1 en latencia percibida. Esta vía
+está agotada.
 
-La referencia de HuggingFace usa 64 ms para el cierre en blando, pero corre
-sobre GPU, donde una especulación fallida sale gratis. En CPU te roba núcleos,
-así que 192 ms queda por encima de las pausas entre palabras y aún así ahorra.
+Desactívalo con `--no-speculative` para medir la diferencia.
 
-Desactívalo con `--no-speculative` para medir la diferencia en tu máquina.
+## 5. Glosario
 
-## 5. Leer la salida
-
-Cada turno imprime:
+[`glossary.txt`](glossary.txt) lista términos que el traductor **no** debe
+traducir. Una entrada por línea:
 
 ```
-ES  buenos días, gracias por tomarse el tiempo
-EN  good morning, thank you for taking the time
-  audio  2.35s | STT   404ms (real 612, spec) | MT   31 | TTS  142 | TOTAL   577ms
+SharePoint Framework      # se protege y vuelve tal cual
+spfx => SPFx              # además normaliza la grafía
+# comentario
 ```
 
-`STT` es lo que **bloqueaste** esperando; entre paréntesis, lo que realmente
-costó el modelo. La diferencia es lo que la especulación te ahorró.
+Los términos se sustituyen por marcadores antes del MT y se restauran
+después. **El formato del marcador importa**, medido contra Opus-MT:
 
-`TOTAL` va desde el commit del turno hasta el primer audio. Súmale los 400 ms
-de `hard_silence_ms`: esa es la latencia que percibes. Al salir con `Ctrl+C`
-obtienes media, p90, y el porcentaje de turnos donde la especulación sirvió.
+| marcador | sobrevive |
+|---|---|
+| `__TERM_0__` | no — pierde el índice |
+| `<<0>>` | no — se corrompe |
+| `XX0XX` | sí |
 
-## 6. Ajustar
+La grafía del archivo normaliza lo que entrega el STT: `onedrive` → `OneDrive`.
 
-Empieza midiendo con los valores por defecto y muévete de uno en uno.
+**Límite importante:** el glosario solo protege términos que el STT ya
+transcribió bien. Si dices *SPFx* y Whisper escribe *PFA X*, no hay nada que
+casar. Para eso está `--stt-prompt`, que siembra el decoder con estos mismos
+términos. Va desactivado por defecto: compáralo con tu voz antes de adoptarlo.
+
+## 6. Motores
+
+| Etapa | Modelo | Runtime |
+|---|---|---|
+| VAD | Silero v5 | onnxruntime |
+| STT | faster-whisper int8 | CTranslate2 |
+| MT | Helsinki Opus-MT | CTranslate2 |
+| TTS | Piper | onnxruntime |
+
+Ninguno necesita PyTorch en ejecución.
+
+### Backend alternativo de STT
+
+El encoder de Whisper procesa **siempre una ventana de 30 s**: medido, 1 s de
+audio cuesta lo mismo que 8 s. Ese coste fijo es el suelo del pipeline.
+`whisper.cpp` es el único que permite recortar esa ventana (`--audio-ctx`).
+
+**No se recomienda.** A contexto completo es más lento que faster-whisper, y
+recortado degrada la transcripción con micrófono real. Se deja disponible
+tras `--stt-backend whispercpp` por si cambia el hardware o el modelo.
+
+## 7. Ajustar
 
 | Síntoma | Qué tocar |
 |---|---|
-| STT >1000 ms | `--model tiny`, o `--threads` = núcleos físicos − 2 |
-| Transcripción con errores | `--model small` (paga ~2x en tiempo) |
-| Te corta a media frase | `--silence 600` |
-| Espera demasiado al final | `--silence 300` |
-| Muchas especulaciones descartadas | sube `--soft-silence` a 250–300 |
-| CPU al tope | `--no-speculative`, o baja `max_speculations_per_turn` |
-| Se dispara con ruido | sube `VADConfig.threshold` a 0.6–0.7 en `config.py` |
-| Se come la primera sílaba | sube `pre_roll_ms` a 400–500 |
+| Transcripción con errores | `--model base` o `small` |
+| STT lento | `--threads` = núcleos físicos − 1 |
+| Te corta a media frase | `--silence 400`, o baja `min_speech_continuation_ms` |
+| Espera demasiado al final | `--silence 250` |
+| Se dispara con ruido | `--vad-threshold 0.65`, `--min-speech 350` |
+| Whisper repite una palabra | sube `--vad-threshold`; ver §8 |
+| Se come la primera sílaba | sube `pre_roll_ms` en `config.py` |
+| Cortes o chasquidos en la voz | `output_latency = "high"` en `config.py` |
+| Siglas mal transcritas | añádelas a `glossary.txt` y prueba `--stt-prompt` |
 | Se traduce a sí mismo | usa audífonos, o verifica que el gate esté activo |
-| La dirección entrante llega tarde/atropellada cuando ambos hablan a la vez | esperado: comparten un solo worker de STT. Prueba `--no-incoming-tts` |
-| STT entrante con errores raros | el resample loopback→16kHz es interpolación lineal simple; si la calidad no alcanza, cambiar a `scipy.signal.resample_poly` en `loopback.py` |
 
-En `config.py` los parámetros con mayor impacto están marcados `[TUNE]`.
+En `config.py` los parámetros con más impacto están marcados `[TUNE]`.
 
-## 7. Pruebas
+## 8. Anti-alucinación
 
-La máquina de estados es la parte con más riesgo de romperse al ajustar
-parámetros. Corre esto después de cada cambio en `config.py`, el endpointer o
-`pipeline.py`:
+Con ruido de fondo, Whisper entra en bucles repitiendo una palabra. Tres
+defensas, de más barata a más cara:
+
+1. **VAD** — que el ruido no abra turno (`--vad-threshold`, `--min-speech`).
+   Lo que no entra al STT no cuesta nada.
+2. **Decode** — `no_repeat_ngram_size=3` corta el bucle sin reintentos.
+3. **Fallback** — `temperatures=(0.0, 0.2, 0.4)`. faster-whisper detecta el
+   bucle por `compression_ratio` pero solo reintenta si esto es una **lista**;
+   con un escalar la detección queda desconectada. Los decodes extra solo se
+   pagan cuando la salida ya salió repetitiva.
+
+## 9. Pruebas
 
 ```powershell
-python test_endpointer.py      # 13 casos: reapertura, ruido, cortes, turn_id
-python test_speculation.py     # el future se reusa y ahorra tiempo medible
-python test_bidirectional.py   # despacho por direccion, executor compartido, gate_in
+python test_endpointer.py      # maquina de estados: reapertura, ruido, cortes
+python test_speculation.py     # el future se reusa; y no hay dos STT a la vez
+python test_bidirectional.py   # despacho por direccion, executor compartido
+python test_glossary.py        # marcadores, grafia, e integracion con el MT real
 ```
 
-No necesitan micrófono ni modelos: usan un VAD y un STT simulados.
+Las tres primeras no necesitan micrófono ni modelos. `test_glossary.py`
+necesita los modelos para su sección 3 — y esa sección es la que importa,
+porque el bug que tenía el glosario era invisible con un traductor simulado.
 
-## 8. Qué NO hace todavía
+**Los tests no cubren el audio.** Los tres primeros stubbean `sounddevice`
+entero, así que el código de apertura de streams no se ejecuta en ninguna
+suite. Cualquier cambio ahí hay que probarlo corriendo `main.py`.
 
-- **Presencial bidireccional.** `--loopback` solo aplica a `--mode call`. En
-  presencial no hay un audio "del otro" separado del tuyo — se necesitaría
-  detección de idioma por turno sobre un único micrófono compartido.
-- **Hipótesis parciales.** Whisper aquí trabaja por turno cerrado. El streaming
-  real requiere política LocalAgreement-2 (ver `whisper_streaming`). La
-  especulación adelanta el arranque, pero no emite texto parcial.
-- **Glosario** de nombres propios y términos técnicos.
-- **UI.** Todo va por consola; el overlay de subtítulos sería PySide6.
-- **AEC real.** El gate half-duplex es un sustituto burdo. Para presencial serio,
-  WebRTC APM o SpeexDSP.
+## 10. Qué NO hace todavía
 
-## Nota
+Ver [ROADMAP.md](ROADMAP.md) para el plan y las restricciones medidas.
 
-El código no pudo probarse contra hardware de audio real, así que espera algún
-ajuste en la primera corrida — sobre todo en nombres de dispositivos y en la
-versión de `piper-tts` (por eso está fijada en 1.2.0). El bloque de errores más
-probable es la conversión de Opus-MT; si falla, el mensaje te dice qué falta.
-
-La dirección entrante (`--loopback`) tampoco se probó contra hardware real ni
-contra el listado vigente de voces Piper. Si `setup_models.py` falla
-descargando `es_MX-ald-medium`, revisa
-[rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices/tree/main/es)
-y ajusta `PIPER_VOICE_ES` ahí y `tts_in` en `config.py`.
+- **AEC real.** El gate half-duplex es un sustituto burdo.
+- **Hipótesis parciales.** Whisper trabaja por turno cerrado.
+- **GUI.** Todo va por consola.
+- **Presencial bidireccional.** `--loopback` solo aplica a `--mode call`.
+- **Persistencia de configuración.** Todo por CLI en cada arranque.

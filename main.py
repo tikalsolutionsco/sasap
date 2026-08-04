@@ -68,11 +68,23 @@ def resolve_device(name: str | None, want_input: bool) -> int | None:
     ]
     if not matches:
         sys.exit(f"No encontre un dispositivo de {'entrada' if want_input else 'salida'} que contenga '{name}'.")
+
+    # Un mismo altavoz aparece bajo varias APIs de audio, y MME sale primero
+    # en la enumeracion. Medido en este equipo con la voz Piper: MME 183 ms
+    # de latencia de salida, WASAPI 25 ms. Coger la primera coincidencia
+    # elegia siempre la peor.
+    def api_de(i: int) -> str:
+        return sd.query_hostapis(sd.query_devices(i)["hostapi"])["name"]
+
+    preferidos = [m for m in matches if "WASAPI" in api_de(m[0])]
+    elegido = (preferidos or matches)[0]
+
     if len(matches) > 1:
-        print(f"Aviso: '{name}' coincide con {len(matches)} dispositivos, uso el primero:")
+        print(f"Aviso: '{name}' coincide con {len(matches)} dispositivos, uso [{elegido[0]}]:")
         for i, d in matches:
-            print(f"   [{i}] {d['name']}")
-    return matches[0][0]
+            marca = " <-" if i == elegido[0] else "  "
+            print(f"   [{i}] {d['name']}  [{api_de(i)}]{marca}")
+    return elegido[0]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -134,6 +146,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="solo con --stt-backend whispercpp: tamaño de la ventana del "
         "encoder. 0 = completa. segundos_visibles = audio-ctx / 50",
     )
+    p.add_argument(
+        "--stt-prompt",
+        action="store_true",
+        help="siembra el decoder del STT con los terminos de glossary.txt. "
+        "Puede mejorar siglas como SPFx, pero cuesta latencia: compara con tu voz",
+    )
     p.add_argument("--verbose", action="store_true")
     return p
 
@@ -167,6 +185,8 @@ def main() -> None:
         cfg.vad.threshold = args.vad_threshold
     if args.min_speech is not None:
         cfg.vad.min_speech_ms = args.min_speech
+    if args.stt_prompt:
+        cfg.stt.use_prompt = cfg.stt_in.use_prompt = True
     if args.stt_backend:
         cfg.stt.backend = cfg.stt_in.backend = args.stt_backend
     if args.audio_ctx is not None:

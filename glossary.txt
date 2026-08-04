@@ -1,0 +1,42 @@
+# Terminos que el traductor NO debe traducir, en ninguna direccion.
+#
+# Formato:
+#   SharePoint Framework      se protege y vuelve tal como lo dijiste
+#   spfx => SPFx              se protege y vuelve SIEMPRE con esta forma
+#   # comentario
+#
+# Los terminos mas largos tienen prioridad, asi que "SharePoint Framework"
+# gana sobre "SharePoint" y no se parte.
+#
+# Borra este archivo para volver a la lista por defecto de engines.Glossary.
+
+# --- Siglas que el STT suele escribir mal ---
+spfx => SPFx
+sharepoint framework => SharePoint Framework
+graphql => GraphQL
+javascript => JavaScript
+typescript => TypeScript
+api => API
+rest => REST
+html => HTML
+css => CSS
+npm => npm
+
+# --- Productos ---
+SharePoint
+Microsoft
+Azure
+Office
+Teams
+Outlook
+PowerPoint
+OneDrive
+Copilot
+Fabric
+Excel
+Word
+
+# --- Stack ---
+React
+Node
+webpack

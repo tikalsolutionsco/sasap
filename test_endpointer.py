@@ -5,7 +5,7 @@ import numpy as np
 sys.modules['sounddevice'] = types.ModuleType('sounddevice')
 eng = types.ModuleType('engines')
 eng.SileroVAD = eng.SpeechToText = eng.TextToSpeech = eng.Translator = object
-eng.LLMPostProcessor = object
+eng.Glossary = object
 sys.modules['engines'] = eng
 
 from config import FRAME_SAMPLES, FRAME_MS, VADConfig
