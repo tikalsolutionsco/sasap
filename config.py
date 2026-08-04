@@ -108,6 +108,21 @@ class STTConfig:
     # Carpeta de cache de faster-whisper. None = cache global de HuggingFace.
     download_root: Path | None = None
 
+    # [TUNE] Vocabulario de dominio sugerido al decoder. Whisper tiende a
+    # producir los terminos del prompt cuando el audio se les parece. Sin
+    # esto, "SPFx" sale transcrito como "PFA X" y el glosario NO puede
+    # arreglarlo: solo protege terminos que el STT ya escribio bien.
+    # Se rellena solo desde glossary.txt; None lo desactiva.
+    initial_prompt: str | None = None
+    # [TUNE] Desactivado por defecto: el coste en latencia esta MEDIDO
+    # (+130 ms en una frase larga) y el beneficio NO esta demostrado con voz
+    # real -- el banco sintetico no sirve aqui, porque Piper tampoco sabe
+    # pronunciar "SPFx". Activalo con --stt-prompt y compara con tu voz.
+    use_prompt: bool = False
+    # Tope de caracteres del prompt. Uno largo se come contexto del decoder y
+    # aumenta el riesgo de que alucine terminos que nadie dijo.
+    max_prompt_chars: int = 200
+
     # --- Anti-alucinacion ---------------------------------------------------
     # Whisper entra en bucles repitiendo una palabra cuando le llega audio sin
     # voz clara (ruido de fondo, ventilador, musica). Tres defensas, de mas

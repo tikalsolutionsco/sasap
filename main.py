@@ -146,6 +146,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="solo con --stt-backend whispercpp: tamaño de la ventana del "
         "encoder. 0 = completa. segundos_visibles = audio-ctx / 50",
     )
+    p.add_argument(
+        "--stt-prompt",
+        action="store_true",
+        help="siembra el decoder del STT con los terminos de glossary.txt. "
+        "Puede mejorar siglas como SPFx, pero cuesta latencia: compara con tu voz",
+    )
     p.add_argument("--verbose", action="store_true")
     return p
 
@@ -179,6 +185,8 @@ def main() -> None:
         cfg.vad.threshold = args.vad_threshold
     if args.min_speech is not None:
         cfg.vad.min_speech_ms = args.min_speech
+    if args.stt_prompt:
+        cfg.stt.use_prompt = cfg.stt_in.use_prompt = True
     if args.stt_backend:
         cfg.stt.backend = cfg.stt_in.backend = args.stt_backend
     if args.audio_ctx is not None:

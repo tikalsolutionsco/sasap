@@ -177,6 +177,11 @@ class _FasterWhisperSTT:
             # El VAD ya hizo su trabajo aguas arriba.
             vad_filter=False,
             no_speech_threshold=0.6,
+            # Sesga el decoder hacia el vocabulario del dominio. Ver
+            # STTConfig.initial_prompt: el glosario solo puede proteger lo
+            # que el STT transcribio bien, asi que la correccion tiene que
+            # empezar aqui, no despues.
+            initial_prompt=self.cfg.initial_prompt,
             # Los tokens de timestamp se decodifican y luego se tiran: aqui
             # solo usamos s.text. Suprimirlos acorta el decode sin cambiar
             # la transcripcion.
@@ -335,6 +340,30 @@ class Glossary:
                 lambda m: found.get(int(m.group(1)), ""), text
             )
         return text
+
+    def as_prompt(self, limit: int = 200) -> str | None:
+        """Los terminos, como sugerencia de vocabulario para el STT.
+
+        El glosario arregla la traduccion, pero no puede hacer nada si el
+        STT nunca escribio el termino. Sembrando el decoder con esta lista,
+        "SPFx" deja de salir como "PFA X".
+
+        Se recorta a `limit` porque un prompt largo consume contexto del
+        decoder y lo empuja a alucinar terminos que nadie dijo. Los mas
+        cortos primero: caben mas siglas, que son las que peor transcribe.
+        """
+        if not self._terms:
+            return None
+        # La forma CANONICA, no la clave de busqueda: sembrar el decoder con
+        # "spfx" en minusculas le enseña justo la grafia que queremos evitar.
+        canonicos = {self.replacements.get(t.lower(), t) for t in self._terms}
+        prompt, cortos = "", sorted(canonicos, key=len)
+        for term in cortos:
+            candidato = f"{prompt}, {term}" if prompt else term
+            if len(candidato) > limit:
+                break
+            prompt = candidato
+        return prompt or None
 
     def warmup(self) -> None:
         pass

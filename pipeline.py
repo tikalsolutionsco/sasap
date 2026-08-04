@@ -277,6 +277,17 @@ class TranslationPipeline:
         print("Cargando modelos...")
         t0 = time.perf_counter()
 
+        # El glosario se construye ANTES que los motores: sus terminos
+        # siembran el prompt del STT. Corregir la transcripcion en origen es
+        # lo unico que arregla "SPFx" -> "PFA X"; el glosario por si solo
+        # llega tarde, cuando el termino ya se perdio.
+        glosario = Glossary(path=GLOSSARY_PATH)
+        prompt = glosario.as_prompt(cfg.stt.max_prompt_chars) if cfg.stt.use_prompt else None
+        if prompt:
+            cfg.stt.initial_prompt = prompt
+            cfg.stt_in.initial_prompt = prompt
+            log.info("Prompt de vocabulario para el STT: %s", prompt)
+
         gate_out = threading.Event()
         gate_out.set()
         self.raw_qs: dict[str, queue.Queue] = {"out": queue.Queue(maxsize=200)}
@@ -290,7 +301,7 @@ class TranslationPipeline:
                 output_device=None,  # se fija en run()
                 gate=gate_out,
                 gate_enabled=cfg.routing.half_duplex,
-                glossary=Glossary(path=GLOSSARY_PATH),
+                glossary=glosario,
             )
         }
         self.endpointers: dict[str, Endpointer] = {
@@ -316,7 +327,7 @@ class TranslationPipeline:
             )
             # El glosario tambien protege la direccion entrante: los nombres
             # de producto no se traducen en ningun sentido.
-            self.directions["in"].glossary = Glossary(path=GLOSSARY_PATH)
+            self.directions["in"].glossary = glosario
             self.endpointers["in"] = Endpointer(cfg.vad, SileroVAD(cfg.vad, SAMPLE_RATE))
 
         print(f"Modelos cargados en {time.perf_counter() - t0:.1f}s. Calentando...")
