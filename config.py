@@ -81,7 +81,14 @@ class STTConfig:
     # [TUNE] Solo para backend="whispercpp". 0 = ventana completa (1500).
     # Relacion: segundos_visibles = audio_ctx / 50. DEBE cubrir
     # VADConfig.max_utterance_ms o los turnos largos se truncan en silencio.
-    # 512 -> 10.2 s, con margen sobre los 8 s de max_utterance_ms.
+    #
+    # AVISO: 512 se valido contra habla SINTETIZADA con Piper (limpia,
+    # articulacion uniforme, sin ruido) y ahi no perdia calidad. Contra un
+    # microfono real la transcripcion SI se degrada de forma notoria. Recortar
+    # el encoder le quita al modelo justo el margen que necesita con audio
+    # sucio. Si usas este backend, sube audio_ctx hasta que la calidad
+    # aguante -- pero por encima de ~768 ya es mas lento que faster-whisper y
+    # deja de tener sentido.
     audio_ctx: int = 512
 
     # [TUNE] tiny | base | small. En CPU arranca con base.

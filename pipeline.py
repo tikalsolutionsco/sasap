@@ -406,9 +406,9 @@ class TranslationPipeline:
                 self.discarded_speculations += 1
             return
 
-        self._handle_commit(event)
+        self._handle_commit(event, executor)
 
-    def _handle_commit(self, event: TurnEvent) -> None:
+    def _handle_commit(self, event: TurnEvent, executor: ThreadPoolExecutor) -> None:
         eng = self.directions[event.direction]
         t_commit = time.perf_counter()
         timing = TurnTiming(
@@ -429,9 +429,20 @@ class TranslationPipeline:
             timing.stt_total_ms = (now - t_started) * 1000
         else:
             if pending is not None:
+                # cancel() devuelve False si la especulacion YA arranco, y en
+                # ese caso sigue corriendo en el hilo del executor. Antes esto
+                # se ignoraba y la linea siguiente entraba a transcribe() por
+                # el hilo de proceso: dos inferencias a la vez sobre el mismo
+                # modelo. faster-whisper lo toleraba en silencio; whisper.cpp
+                # aborta el proceso (GGML_ASSERT(!sched->is_alloc)).
+                # Ningun motor de STT aqui es thread-safe.
                 pending[2].cancel()
                 self.discarded_speculations += 1
-            source = eng.stt.transcribe(event.audio)
+            # Pasar SIEMPRE por el executor de un worker, aunque no haya nada
+            # que reaprovechar: es lo que serializa las inferencias. Si quedo
+            # una especulacion viva, esto hace cola detras de ella en vez de
+            # pisarla.
+            source = executor.submit(eng.stt.transcribe, event.audio).result()
             timing.stt_wait_ms = (time.perf_counter() - t_commit) * 1000
             timing.stt_total_ms = timing.stt_wait_ms
 
