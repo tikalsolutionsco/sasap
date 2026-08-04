@@ -261,6 +261,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="activa la cancelacion de eco y APAGA el gate half-duplex de "
         "salida: permite hablar mientras la traduccion suena. Experimental",
     )
+    p.add_argument(
+        "--gui",
+        action="store_true",
+        help="abre la ventana con subtitulos en vivo, niveles y latencias",
+    )
     p.add_argument("--verbose", action="store_true")
     return p
 
@@ -425,7 +430,20 @@ def main() -> None:
 
     from pipeline import TranslationPipeline
 
-    TranslationPipeline(cfg).run(
+    pipeline = TranslationPipeline(cfg)
+
+    if args.gui:
+        import gui
+
+        gui.lanza(
+            pipeline,
+            input_device=in_dev,
+            output_device=out_dev,
+            incoming_output_device=incoming_out_dev,
+        )
+        return
+
+    pipeline.run(
         input_device=in_dev,
         output_device=out_dev,
         incoming_output_device=incoming_out_dev,

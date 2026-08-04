@@ -94,6 +94,16 @@ A partir de ahí basta con:
 python main.py
 ```
 
+Con ventana en vez de consola:
+
+```powershell
+python main.py --gui
+```
+
+Muestra los subtítulos en vivo, el nivel del micrófono y del audio remoto, y
+las latencias de cada turno. Usa `tkinter`, que viene con Python: sin
+dependencias que instalar.
+
 O, sin activar el entorno, **doble clic en `traslate.bat`**. Ese lanzador
 usa el `venv` del proyecto y hace pausa al final para que puedas leer el
 resumen de latencias antes de que se cierre la ventana.
@@ -227,7 +237,7 @@ tras `--stt-backend whispercpp` por si cambia el hardware o el modelo.
 | Te corta a media frase | `--silence 400`, o baja `min_speech_continuation_ms` |
 | Espera demasiado al final | `--silence 250` |
 | Se dispara con ruido | `--vad-threshold 0.65`, `--min-speech 350` |
-| Whisper repite una palabra | sube `--vad-threshold`; ver §8 |
+| Whisper repite una palabra | sube `--vad-threshold`; ver §9 |
 | Se come la primera sílaba | sube `pre_roll_ms` en `config.py` |
 | Cortes o chasquidos en la voz | `output_latency = "high"` en `config.py` |
 | Siglas mal transcritas | añádelas a `glossary.txt` y prueba `--stt-prompt` |
@@ -235,7 +245,30 @@ tras `--stt-backend whispercpp` por si cambia el hardware o el modelo.
 
 En `config.py` los parámetros con más impacto están marcados `[TUNE]`.
 
-## 8. Anti-alucinación
+## 8. Cancelación de eco (`--aec`)
+
+El gate half-duplex descarta el micrófono mientras suena la traducción: no
+puedes hablar encima. `--aec` lo sustituye por un cancelador que estima el
+eco del altavoz y lo resta, dejando el canal abierto en ambos sentidos.
+
+Está implementado en `aec.py` con numpy — un filtro adaptativo particionado
+en frecuencia. No es por gusto: ninguna librería de AEC se instala aquí.
+`webrtc-audio-processing` y `speexdsp` necesitan compilarse contra su
+librería nativa, y sin toolchain de C en Windows fallan al construir la wheel.
+
+Medido sobre eco sintético (`python test_aec.py`):
+
+| | |
+|---|---|
+| ERLE | 22,3 dB una vez convergido |
+| Doble conversación | la voz cercana sobrevive, r = 0,92 |
+| Coste | 0,23 ms por frame de 32 ms — 0,7% del tiempo real |
+
+**Experimental.** Una sala real, con un altavoz que satura y un camino
+acústico que cambia al moverte, es bastante más dura que un banco sintético.
+Si al activarlo oyes que se traduce a sí mismo, quita `--aec` y vuelve al gate.
+
+## 9. Anti-alucinación
 
 Con ruido de fondo, Whisper entra en bucles repitiendo una palabra. Tres
 defensas, de más barata a más cara:
@@ -248,7 +281,7 @@ defensas, de más barata a más cara:
    con un escalar la detección queda desconectada. Los decodes extra solo se
    pagan cuando la salida ya salió repetitiva.
 
-## 9. Pruebas
+## 10. Pruebas
 
 ```powershell
 python test_endpointer.py      # maquina de estados: reapertura, ruido, cortes
@@ -256,6 +289,7 @@ python test_speculation.py     # el future se reusa; y no hay dos STT a la vez
 python test_bidirectional.py   # despacho por direccion, executor compartido
 python test_glossary.py        # marcadores, grafia, e integracion con el MT real
 python test_settings.py        # persistencia: ida y vuelta, archivos rotos, precedencia
+python test_aec.py             # cancelacion de eco: ERLE, doble conversacion, coste
 ```
 
 Todas menos `test_glossary.py` corren sin micrófono ni modelos. `test_glossary.py`
@@ -266,11 +300,9 @@ porque el bug que tenía el glosario era invisible con un traductor simulado.
 entero, así que el código de apertura de streams no se ejecuta en ninguna
 suite. Cualquier cambio ahí hay que probarlo corriendo `main.py`.
 
-## 10. Qué NO hace todavía
+## 11. Qué NO hace todavía
 
 Ver [ROADMAP.md](ROADMAP.md) para el plan y las restricciones medidas.
 
-- **AEC real.** El gate half-duplex es un sustituto burdo.
 - **Hipótesis parciales.** Whisper trabaja por turno cerrado.
-- **GUI.** Todo va por consola.
 - **Presencial bidireccional.** `--loopback` solo aplica a `--mode call`.
