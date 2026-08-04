@@ -70,7 +70,17 @@ def resolve_device(name: str | None, want_input: bool) -> int | None:
         if name.lower() in d["name"].lower() and d[key] > 0
     ]
     if not matches:
-        sys.exit(f"No encontre un dispositivo de {'entrada' if want_input else 'salida'} que contenga '{name}'.")
+        # Con configuracion guardada esto pasa al desenchufar unos auriculares
+        # o cambiar de docking: el nombre guardado deja de existir. Decir que
+        # hacer, no solo que fallo.
+        sys.exit(
+            f"No encontre un dispositivo de "
+            f"{'entrada' if want_input else 'salida'} que contenga '{name}'.\n\n"
+            f"Puede que lo hayas desconectado, o que cambiara de nombre.\n"
+            f"  python main.py --list-devices        ver los disponibles\n"
+            f"  python main.py --show-config         ver lo que hay guardado\n"
+            f"  python main.py --save-config ...     guardar el nombre nuevo"
+        )
 
     # Un mismo altavoz aparece bajo varias APIs de audio, y MME sale primero
     # en la enumeracion. Medido en este equipo con la voz Piper: MME 183 ms
@@ -375,6 +385,16 @@ def main() -> None:
 
     if loaded_from:
         print(f"Configuracion cargada de {loaded_from}")
+    elif not args.no_config:
+        # Primer arranque: va a funcionar con los valores por defecto, pero
+        # sin saber cuales son tus dispositivos. Decirlo ahora ahorra una
+        # sesion entera preguntandose por que suena por donde no toca.
+        print(
+            "Sin configuracion guardada: uso los valores por defecto.\n"
+            "Para no repetir banderas en cada arranque:\n"
+            "  python main.py --save-config --mode inperson "
+            '--input "Microfono" --output "Altavoz"\n'
+        )
 
     in_dev = resolve_device(cfg.routing.input_device, want_input=True)
     out_dev = resolve_device(cfg.routing.output_device, want_input=False)
