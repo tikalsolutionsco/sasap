@@ -67,6 +67,23 @@ class VADConfig:
 
 @dataclass
 class STTConfig:
+    # [TUNE] Motor de STT:
+    #   "faster-whisper" (default) CTranslate2. Robusto y bien optimizado,
+    #       pero su encoder procesa SIEMPRE una ventana de 30 s: medido en
+    #       un i7-8550U, 1 s de audio cuesta lo mismo que 8 s (~790 ms).
+    #       Ese coste fijo es el suelo de latencia del pipeline.
+    #   "whispercpp"     pywhispercpp. Mas lento a contexto completo
+    #       (~1135 ms), pero es el unico que expone `audio_ctx` para
+    #       recortar la ventana del encoder. Con audio_ctx=512 baja a
+    #       ~630 ms sin perder calidad. Requiere: pip install pywhispercpp
+    backend: str = "faster-whisper"
+
+    # [TUNE] Solo para backend="whispercpp". 0 = ventana completa (1500).
+    # Relacion: segundos_visibles = audio_ctx / 50. DEBE cubrir
+    # VADConfig.max_utterance_ms o los turnos largos se truncan en silencio.
+    # 512 -> 10.2 s, con margen sobre los 8 s de max_utterance_ms.
+    audio_ctx: int = 512
+
     # [TUNE] tiny | base | small. En CPU arranca con base.
     model_size: str = "base"
     compute_type: str = "int8"
