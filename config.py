@@ -54,9 +54,11 @@ class VADConfig:
     # Sin esto, cualquier chasquido reabre el turno.
     min_speech_continuation_ms: int = 192
 
-    # No especules sobre fragmentos cortos: el STT costaria mas de lo que
-    # ahorra y la probabilidad de reapertura es alta.
-    min_speculative_ms: int = 700
+    # [TUNE] No especules sobre fragmentos cortos: el STT costaria mas de lo
+    # que ahorra y la probabilidad de reapertura es alta. A 700 ms se quedaban
+    # fuera demasiados turnos cortos (medido: 3 de 8 no especulaban); 400 ms
+    # deja pasar la frase corta tipica sin especular sobre monosilabos.
+    min_speculative_ms: int = 400
 
     # Tope de especulaciones por turno. Acota el desperdicio de CPU cuando
     # hablas entrecortado.

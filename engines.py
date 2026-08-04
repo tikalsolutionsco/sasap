@@ -108,6 +108,10 @@ class SpeechToText:
             # El VAD ya hizo su trabajo aguas arriba.
             vad_filter=False,
             no_speech_threshold=0.6,
+            # Los tokens de timestamp se decodifican y luego se tiran: aqui
+            # solo usamos s.text. Suprimirlos acorta el decode sin cambiar
+            # la transcripcion.
+            without_timestamps=True,
         )
         return " ".join(s.text.strip() for s in segments).strip()
 
