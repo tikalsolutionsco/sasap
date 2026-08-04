@@ -286,7 +286,9 @@ class TranslationPipeline:
         if prompt:
             cfg.stt.initial_prompt = prompt
             cfg.stt_in.initial_prompt = prompt
-            log.info("Prompt de vocabulario para el STT: %s", prompt)
+            # print y no log.info: cambia lo que el STT produce, asi que
+            # el usuario tiene que verlo sin tener que pedir --verbose.
+            print(f"Prompt de vocabulario para el STT: {prompt}")
 
         gate_out = threading.Event()
         gate_out.set()
