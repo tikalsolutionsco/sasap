@@ -538,11 +538,48 @@ class TranslationPipeline:
             base.pop("latency")
             return sd.OutputStream(**base)
 
+    def _open_input_stream(self, device) -> sd.InputStream:
+        """Abre la captura del microfono.
+
+        Silero VAD exige 16 kHz exactos y frames de 512 muestras, pero WASAPI
+        solo acepta la frecuencia nativa del dispositivo (48 kHz aqui). Sin
+        auto_convert, pedir 16 kHz sobre un dispositivo WASAPI revienta con
+        'Invalid sample rate'. Misma solucion que en la salida, y la misma
+        cadena de reintentos: nunca dejar al usuario sin microfono por querer
+        afinar la latencia.
+        """
+        base = dict(
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype="float32",
+            blocksize=FRAME_SAMPLES,
+            device=device,
+            callback=self._on_audio,
+        )
+        intentos = []
+        if self._is_wasapi(device, want_input=True):
+            intentos.append(
+                dict(base, latency=self.cfg.routing.output_latency,
+                     extra_settings=sd.WasapiSettings(auto_convert=True))
+            )
+        intentos.append(dict(base, latency=self.cfg.routing.output_latency))
+        intentos.append(base)
+
+        for i, kwargs in enumerate(intentos):
+            try:
+                return sd.InputStream(**kwargs)
+            except Exception:
+                if i == len(intentos) - 1:
+                    raise
+                log.debug("Intento %d de abrir el microfono fallo", i, exc_info=True)
+        raise RuntimeError("inalcanzable")
+
     @staticmethod
-    def _is_wasapi(device) -> bool:
+    def _is_wasapi(device, want_input: bool = False) -> bool:
         try:
-            idx = sd.default.device[1] if device is None else device
-            return "WASAPI" in sd.query_hostapis(sd.query_devices(idx)["hostapi"])["name"]
+            if device is None:
+                device = sd.default.device[0 if want_input else 1]
+            return "WASAPI" in sd.query_hostapis(sd.query_devices(device)["hostapi"])["name"]
         except Exception:
             return False
 
@@ -648,14 +685,7 @@ class TranslationPipeline:
         if loopback is not None:
             loopback.start()
 
-        with sd.InputStream(
-            samplerate=SAMPLE_RATE,
-            channels=1,
-            dtype="float32",
-            blocksize=FRAME_SAMPLES,
-            device=input_device,
-            callback=self._on_audio,
-        ):
+        with self._open_input_stream(input_device):
             mode = "especulativo" if self.cfg.vad.speculative else "clasico"
             extra = " + EN->ES (loopback)" if self.incoming_enabled else ""
             print(f"Escuchando en modo {mode}{extra}. Habla en español. Ctrl+C para salir.\n")
