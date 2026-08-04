@@ -94,6 +94,10 @@ A partir de ahí basta con:
 python main.py
 ```
 
+O, sin activar el entorno, **doble clic en `traslate.bat`**. Ese lanzador
+usa el `venv` del proyecto y hace pausa al final para que puedas leer el
+resumen de latencias antes de que se cierre la ventana.
+
 | Bandera | Qué hace |
 |---|---|
 | `--save-config` | guarda los ajustes actuales y sale |
