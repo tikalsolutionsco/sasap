@@ -12,6 +12,12 @@ piper-tts>=1.3,<2         # 1.3+ ya no necesita piper-phonemize (no hay wheels e
 # soporte WASAPI loopback nativo en Windows.
 PyAudioWPatch>=0.2.12.7
 
+# Solo para --stt-backend whispercpp. Es el unico motor que expone
+# `audio_ctx` para recortar la ventana de 30 s del encoder, que es donde se
+# va el coste fijo por turno. Sin esto, el default (faster-whisper) funciona
+# igual.
+pywhispercpp>=1.5.0
+
 # Solo para setup_models.py (conversion de Opus-MT). Puedes desinstalarlo
 # despues de correr el setup:
 #   pip install torch --index-url https://download.pytorch.org/whl/cpu

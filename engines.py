@@ -74,6 +74,72 @@ class SileroVAD:
 
 
 class SpeechToText:
+    """STT con backend intercambiable.
+
+    Sigue siendo el unico nombre publico: `pipeline.py` construye
+    SpeechToText(cfg) sin saber que motor hay debajo. El backend se elige
+    con STTConfig.backend.
+    """
+
+    def __init__(self, cfg: STTConfig) -> None:
+        if cfg.backend == "faster-whisper":
+            self._impl = _FasterWhisperSTT(cfg)
+        elif cfg.backend == "whispercpp":
+            self._impl = _WhisperCppSTT(cfg)
+        else:
+            raise ValueError(
+                f"backend de STT desconocido: {cfg.backend!r}. "
+                "Usa 'faster-whisper' o 'whispercpp'."
+            )
+
+    def transcribe(self, audio: np.ndarray) -> str:
+        return self._impl.transcribe(audio)
+
+    def warmup(self) -> None:
+        """La primera inferencia es 3-5x mas lenta. Sacala del camino."""
+        self.transcribe(np.zeros(16_000, dtype=np.float32))
+
+
+class _WhisperCppSTT:
+    """pywhispercpp. Elegido solo por `audio_ctx`.
+
+    A contexto completo es mas lento que faster-whisper; lo que lo hace
+    valer la pena es poder recortar la ventana del encoder, que es donde
+    se va el coste fijo por turno.
+    """
+
+    def __init__(self, cfg: STTConfig) -> None:
+        try:
+            from pywhispercpp.model import Model
+        except ImportError as exc:
+            raise SystemExit(
+                "El backend 'whispercpp' necesita pywhispercpp.\n"
+                "  pip install pywhispercpp\n"
+                "O vuelve al backend por defecto con --stt-backend faster-whisper."
+            ) from exc
+
+        self.cfg = cfg
+        self.model = Model(
+            cfg.model_size,
+            n_threads=cfg.cpu_threads,
+            language=cfg.language,
+            audio_ctx=cfg.audio_ctx,
+            translate=False,
+            # Un turno del endpointer es una sola frase: no hay contexto
+            # previo que arrastrar (mismo motivo que
+            # condition_on_previous_text=False en faster-whisper).
+            no_context=True,
+            single_segment=True,
+            print_progress=False,
+            print_realtime=False,
+        )
+
+    def transcribe(self, audio: np.ndarray) -> str:
+        segments = self.model.transcribe(audio)
+        return " ".join(s.text.strip() for s in segments).strip()
+
+
+class _FasterWhisperSTT:
     """faster-whisper en int8 sobre CPU."""
 
     def __init__(self, cfg: STTConfig) -> None:
@@ -92,22 +158,27 @@ class SpeechToText:
             **kwargs,
         )
 
-    def warmup(self) -> None:
-        """La primera inferencia es 3-5x mas lenta. Sacala del camino."""
-        self.transcribe(np.zeros(16_000, dtype=np.float32))
-
     def transcribe(self, audio: np.ndarray) -> str:
         segments, _ = self.model.transcribe(
             audio,
             language=self.cfg.language,
             beam_size=self.cfg.beam_size,
-            temperature=0.0,
+            # LISTA, no escalar: faster-whisper solo activa la deteccion de
+            # bucles repetitivos (compression_ratio_threshold) si tiene a que
+            # temperatura reintentar. Ver STTConfig.temperatures.
+            temperature=list(self.cfg.temperatures),
+            no_repeat_ngram_size=self.cfg.no_repeat_ngram_size,
+            repetition_penalty=self.cfg.repetition_penalty,
             # Critico con audio segmentado por VAD: si lo dejas activado,
             # Whisper entra en bucles de alucinacion repitiendo la frase previa.
             condition_on_previous_text=False,
             # El VAD ya hizo su trabajo aguas arriba.
             vad_filter=False,
             no_speech_threshold=0.6,
+            # Los tokens de timestamp se decodifican y luego se tiran: aqui
+            # solo usamos s.text. Suprimirlos acorta el decode sin cambiar
+            # la transcripcion.
+            without_timestamps=True,
         )
         return " ".join(s.text.strip() for s in segments).strip()
 

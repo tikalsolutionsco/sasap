@@ -86,6 +86,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--silence", type=int, default=None, help="ms de silencio para el commit (hard)")
     p.add_argument("--soft-silence", type=int, default=None, help="ms de silencio para el cierre en blando")
     p.add_argument("--no-speculative", action="store_true", help="desactiva el turn-taking especulativo")
+    p.add_argument(
+        "--vad-threshold",
+        type=float,
+        default=None,
+        help="umbral del VAD, 0.0-1.0 (default 0.5). Subelo a 0.6-0.7 si el "
+        "ruido de fondo abre turnos y Whisper alucina",
+    )
+    p.add_argument(
+        "--min-speech",
+        type=int,
+        default=None,
+        help="ms de habla continua para abrir un turno (default 250). Subelo "
+        "para filtrar golpes y rafagas cortas",
+    )
     p.add_argument("--no-gate", action="store_true", help="desactiva el half-duplex")
     p.add_argument(
         "--loopback",
@@ -105,6 +119,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-incoming-tts",
         action="store_true",
         help="desactiva el TTS de la direccion entrante (deja solo subtitulos)",
+    )
+    p.add_argument(
+        "--stt-backend",
+        choices=["faster-whisper", "whispercpp"],
+        default=None,
+        help="motor de STT. 'whispercpp' permite recortar la ventana del "
+        "encoder con --audio-ctx (mas rapido); 'faster-whisper' es el default",
+    )
+    p.add_argument(
+        "--audio-ctx",
+        type=int,
+        default=None,
+        help="solo con --stt-backend whispercpp: tamaño de la ventana del "
+        "encoder. 0 = completa. segundos_visibles = audio-ctx / 50",
     )
     p.add_argument("--verbose", action="store_true")
     return p
@@ -133,6 +161,31 @@ def main() -> None:
         cfg.vad.soft_silence_ms = args.soft_silence
     if args.no_speculative:
         cfg.vad.speculative = False
+    if args.vad_threshold is not None:
+        if not 0.0 <= args.vad_threshold <= 1.0:
+            sys.exit(f"--vad-threshold debe estar entre 0.0 y 1.0 (diste {args.vad_threshold}).")
+        cfg.vad.threshold = args.vad_threshold
+    if args.min_speech is not None:
+        cfg.vad.min_speech_ms = args.min_speech
+    if args.stt_backend:
+        cfg.stt.backend = cfg.stt_in.backend = args.stt_backend
+    if args.audio_ctx is not None:
+        cfg.stt.audio_ctx = cfg.stt_in.audio_ctx = args.audio_ctx
+
+    # El encoder recortado solo "ve" audio_ctx/50 segundos. Si eso no cubre
+    # el turno mas largo que el VAD puede entregar, la cola de la frase se
+    # transcribe como silencio: rapido y equivocado, que es peor que lento.
+    if cfg.stt.backend == "whispercpp" and cfg.stt.audio_ctx > 0:
+        visible_ms = cfg.stt.audio_ctx * 20  # 1500 ctx <-> 30_000 ms
+        if visible_ms < cfg.vad.max_utterance_ms:
+            sys.exit(
+                f"--audio-ctx {cfg.stt.audio_ctx} solo cubre {visible_ms/1000:.1f}s, "
+                f"pero un turno puede durar hasta {cfg.vad.max_utterance_ms/1000:.1f}s "
+                f"(VADConfig.max_utterance_ms).\n"
+                f"Los turnos largos se truncarian sin aviso. Usa "
+                f"--audio-ctx {-(-cfg.vad.max_utterance_ms // 20)} o mas, "
+                f"o baja max_utterance_ms en config.py."
+            )
 
     if cfg.vad.soft_silence_ms >= cfg.vad.hard_silence_ms:
         sys.exit(

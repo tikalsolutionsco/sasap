@@ -5,6 +5,7 @@ import numpy as np
 sys.modules['sounddevice'] = types.ModuleType('sounddevice')
 eng = types.ModuleType('engines')
 eng.SileroVAD = eng.SpeechToText = eng.TextToSpeech = eng.Translator = object
+eng.LLMPostProcessor = object
 sys.modules['engines'] = eng
 
 from config import FRAME_SAMPLES, FRAME_MS, VADConfig
@@ -74,9 +75,12 @@ kinds = [k for _, k, _ in ev]
 check("ignora el ruido corto", K.REOPEN not in kinds, str(kinds))
 check("igual llega al commit", kinds[-1] is K.COMMIT)
 
-# 4. Fragmento corto: no vale la pena especular
-print("\n4) frase de 500 ms (bajo min_speculative_ms)")
-ev, _ = run(si(5) + sp(15) + si(20))
+# 4. Fragmento corto: no vale la pena especular.
+# La longitud se deriva de la config: si se ajusta min_speculative_ms, el
+# caso sigue probando lo que dice probar en vez de un valor fosilizado.
+short_frames = max(cfg.min_speech_ms // FRAME_MS + 1, cfg.min_speculative_ms // FRAME_MS - 2)
+print(f"\n4) frase de {short_frames * FRAME_MS} ms (bajo min_speculative_ms={cfg.min_speculative_ms})")
+ev, _ = run(si(5) + sp(short_frames) + si(20))
 kinds = [k for _, k, _ in ev]
 check("no especula sobre fragmentos", kinds == [K.COMMIT], str(kinds))
 

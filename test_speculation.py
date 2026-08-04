@@ -6,6 +6,7 @@ import numpy as np
 sys.modules['sounddevice'] = types.ModuleType('sounddevice')
 eng = types.ModuleType('engines')
 eng.SileroVAD = eng.SpeechToText = eng.TextToSpeech = eng.Translator = object
+eng.LLMPostProcessor = object
 sys.modules['engines'] = eng
 spec = importlib.util.spec_from_file_location('pl', 'pipeline.py')
 pl = importlib.util.module_from_spec(spec); sys.modules['pl'] = pl
@@ -87,3 +88,48 @@ print("   PASS  el turn_id protege contra cruces")
 
 ex.shutdown(wait=False)
 print("\nIntegracion OK")
+
+# E) REGRESION: una especulacion que YA arranco no puede solaparse con el
+#    transcribe del commit. Future.cancel() devuelve False una vez que la
+#    tarea empezo, y antes ese valor se ignoraba: el hilo de proceso entraba
+#    a transcribe() mientras el executor seguia dentro de la especulacion
+#    vieja. Ningun motor de STT aqui es thread-safe; whisper.cpp lo detecta
+#    y aborta el proceso (GGML_ASSERT(!sched->is_alloc)).
+print("\nE) especulacion viva + commit de otro turno: nunca se solapan")
+
+import threading
+
+class ConcurrencySTT:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.activos = 0
+        self.max_activos = 0
+        self.calls = 0
+    def transcribe(self, audio):
+        with self.lock:
+            self.calls += 1
+            self.activos += 1
+            self.max_activos = max(self.max_activos, self.activos)
+        time.sleep(0.25)
+        with self.lock:
+            self.activos -= 1
+        return "hola que tal"
+
+p5 = Pipe()
+vigia = ConcurrencySTT()
+p5.directions["out"].stt = vigia
+ex5 = ThreadPoolExecutor(max_workers=1)
+
+# Especulacion del turno 1: arranca de inmediato en el executor.
+p5._handle_event(pl.TurnEvent(K.SPECULATIVE, 1, audio), ex5)
+time.sleep(0.05)          # dejar que la tarea ENTRE en transcribe
+# Commit de un turno DISTINTO: el turn_id no casa, asi que el codigo intenta
+# cancelar la especulacion viva -- que ya no se puede cancelar -- y transcribe.
+p5._handle_event(pl.TurnEvent(K.COMMIT, 2, audio), ex5)
+
+assert vigia.calls == 2, f"esperaba 2 transcripciones, hubo {vigia.calls}"
+assert vigia.max_activos == 1, (
+    f"DOS STT SOLAPADOS: concurrencia maxima observada {vigia.max_activos}")
+print(f"   PASS  nunca hubo dos STT a la vez (maximo {vigia.max_activos}, "
+      f"{vigia.calls} transcripciones)")
+ex5.shutdown(wait=False)

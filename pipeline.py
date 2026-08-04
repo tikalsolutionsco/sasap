@@ -245,6 +245,11 @@ class DirectionEngines:
     speak_enabled: bool = True
     # Post-procesador LLM opcional para corregir terminología técnica.
     llm_post: LLMPostProcessor | None = None
+    # Stream de salida persistente. Abrir un OutputStream WASAPI cuesta
+    # decenas de ms y antes ocurria DENTRO del camino critico, una vez por
+    # turno. Se abre perezosamente en el primer _speak (para entonces
+    # output_device ya quedo fijado en run()) y se reusa hasta el cierre.
+    stream: sd.OutputStream | None = None
 
 
 class TranslationPipeline:
@@ -401,9 +406,9 @@ class TranslationPipeline:
                 self.discarded_speculations += 1
             return
 
-        self._handle_commit(event)
+        self._handle_commit(event, executor)
 
-    def _handle_commit(self, event: TurnEvent) -> None:
+    def _handle_commit(self, event: TurnEvent, executor: ThreadPoolExecutor) -> None:
         eng = self.directions[event.direction]
         t_commit = time.perf_counter()
         timing = TurnTiming(
@@ -424,9 +429,20 @@ class TranslationPipeline:
             timing.stt_total_ms = (now - t_started) * 1000
         else:
             if pending is not None:
+                # cancel() devuelve False si la especulacion YA arranco, y en
+                # ese caso sigue corriendo en el hilo del executor. Antes esto
+                # se ignoraba y la linea siguiente entraba a transcribe() por
+                # el hilo de proceso: dos inferencias a la vez sobre el mismo
+                # modelo. faster-whisper lo toleraba en silencio; whisper.cpp
+                # aborta el proceso (GGML_ASSERT(!sched->is_alloc)).
+                # Ningun motor de STT aqui es thread-safe.
                 pending[2].cancel()
                 self.discarded_speculations += 1
-            source = eng.stt.transcribe(event.audio)
+            # Pasar SIEMPRE por el executor de un worker, aunque no haya nada
+            # que reaprovechar: es lo que serializa las inferencias. Si quedo
+            # una especulacion viva, esto hace cola detras de ella en vez de
+            # pisarla.
+            source = executor.submit(eng.stt.transcribe, event.audio).result()
             timing.stt_wait_ms = (time.perf_counter() - t_commit) * 1000
             timing.stt_total_ms = timing.stt_wait_ms
 
@@ -459,6 +475,32 @@ class TranslationPipeline:
             print(timing.as_row())
         print()
 
+    def _output_stream(self, eng: DirectionEngines) -> sd.OutputStream:
+        """Devuelve el stream de salida de la direccion, abriendolo si hace
+        falta. Se abre una sola vez: abrir WASAPI cuesta decenas de ms y en
+        la version anterior ese costo caia en cada turno, dentro del camino
+        critico que mide `tts_first_chunk_ms`."""
+        if eng.stream is None:
+            eng.stream = sd.OutputStream(
+                samplerate=eng.tts.sample_rate,
+                channels=1,
+                dtype="int16",
+                device=eng.output_device,
+                blocksize=0,
+            )
+            eng.stream.start()
+        return eng.stream
+
+    def _close_stream(self, eng: DirectionEngines) -> None:
+        stream, eng.stream = eng.stream, None
+        if stream is None:
+            return
+        try:
+            stream.stop()
+            stream.close()
+        except Exception:
+            log.debug("Error cerrando el stream de salida", exc_info=True)
+
     def _speak(self, direction: str, text: str, t_start: float, timing: TurnTiming) -> None:
         """Sintetiza y reproduce en streaming, con el gate de esta direccion
         cerrado. Si la direccion no habla (solo subtitulos), no sintetiza
@@ -471,15 +513,8 @@ class TranslationPipeline:
         if eng.gate_enabled:
             eng.gate.clear()
 
-        stream = sd.OutputStream(
-            samplerate=eng.tts.sample_rate,
-            channels=1,
-            dtype="int16",
-            device=eng.output_device,
-            blocksize=0,
-        )
         try:
-            stream.start()
+            stream = self._output_stream(eng)
             first = True
             for chunk in eng.tts.stream(text):
                 if first:
@@ -490,9 +525,20 @@ class TranslationPipeline:
                     )
                     first = False
                 stream.write(chunk.reshape(-1, 1))
+            # write() solo encola. Antes, el stop() por turno bloqueaba hasta
+            # drenar el buffer; al reusar el stream ese drenado desaparecio y
+            # el ultimo chunk seguiria sonando cuando el gate se reabre --
+            # nuestro propio TTS entrando por el microfono. Esperar la
+            # latencia del stream lo compensa.
+            time.sleep(stream.latency)
+        except Exception:
+            # El stream persistente pudo quedar en mal estado (dispositivo
+            # desconectado, cambio de default de Windows). Lo tiramos para
+            # que el proximo turno abra uno limpio en vez de heredar el fallo.
+            log.exception("Fallo reproduciendo (%s): reinicio el stream", direction)
+            self._close_stream(eng)
+            raise
         finally:
-            stream.stop()
-            stream.close()
             if eng.gate_enabled:
                 time.sleep(self.cfg.routing.gate_margin_ms / 1000)
                 # Vacia lo que se capturo en esta direccion durante la
@@ -568,6 +614,8 @@ class TranslationPipeline:
             loopback.stop()
         for t in threads:
             t.join(timeout=1.0)
+        for eng in self.directions.values():
+            self._close_stream(eng)
         self.print_summary()
 
     def print_summary(self) -> None:

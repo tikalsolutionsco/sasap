@@ -54,9 +54,11 @@ class VADConfig:
     # Sin esto, cualquier chasquido reabre el turno.
     min_speech_continuation_ms: int = 192
 
-    # No especules sobre fragmentos cortos: el STT costaria mas de lo que
-    # ahorra y la probabilidad de reapertura es alta.
-    min_speculative_ms: int = 700
+    # [TUNE] No especules sobre fragmentos cortos: el STT costaria mas de lo
+    # que ahorra y la probabilidad de reapertura es alta. A 700 ms se quedaban
+    # fuera demasiados turnos cortos (medido: 3 de 8 no especulaban); 400 ms
+    # deja pasar la frase corta tipica sin especular sobre monosilabos.
+    min_speculative_ms: int = 400
 
     # Tope de especulaciones por turno. Acota el desperdicio de CPU cuando
     # hablas entrecortado.
@@ -65,6 +67,30 @@ class VADConfig:
 
 @dataclass
 class STTConfig:
+    # [TUNE] Motor de STT:
+    #   "faster-whisper" (default) CTranslate2. Robusto y bien optimizado,
+    #       pero su encoder procesa SIEMPRE una ventana de 30 s: medido en
+    #       un i7-8550U, 1 s de audio cuesta lo mismo que 8 s (~790 ms).
+    #       Ese coste fijo es el suelo de latencia del pipeline.
+    #   "whispercpp"     pywhispercpp. Mas lento a contexto completo
+    #       (~1135 ms), pero es el unico que expone `audio_ctx` para
+    #       recortar la ventana del encoder. Con audio_ctx=512 baja a
+    #       ~630 ms sin perder calidad. Requiere: pip install pywhispercpp
+    backend: str = "faster-whisper"
+
+    # [TUNE] Solo para backend="whispercpp". 0 = ventana completa (1500).
+    # Relacion: segundos_visibles = audio_ctx / 50. DEBE cubrir
+    # VADConfig.max_utterance_ms o los turnos largos se truncan en silencio.
+    #
+    # AVISO: 512 se valido contra habla SINTETIZADA con Piper (limpia,
+    # articulacion uniforme, sin ruido) y ahi no perdia calidad. Contra un
+    # microfono real la transcripcion SI se degrada de forma notoria. Recortar
+    # el encoder le quita al modelo justo el margen que necesita con audio
+    # sucio. Si usas este backend, sube audio_ctx hasta que la calidad
+    # aguante -- pero por encima de ~768 ya es mas lento que faster-whisper y
+    # deja de tener sentido.
+    audio_ctx: int = 512
+
     # [TUNE] tiny | base | small. En CPU arranca con base.
     model_size: str = "base"
     compute_type: str = "int8"
@@ -75,6 +101,27 @@ class STTConfig:
     language: str = "es"
     # Carpeta de cache de faster-whisper. None = cache global de HuggingFace.
     download_root: Path | None = None
+
+    # --- Anti-alucinacion ---------------------------------------------------
+    # Whisper entra en bucles repitiendo una palabra cuando le llega audio sin
+    # voz clara (ruido de fondo, ventilador, musica). Tres defensas, de mas
+    # barata a mas cara:
+    #
+    # 1) [TUNE] Prohibe repetir n-gramas dentro de una misma transcripcion.
+    #    Corta el bucle durante el decode, sin reintentos: coste ~0 ms.
+    #    3 es seguro para habla natural; 2 empieza a romper repeticiones
+    #    legitimas ("no, no, no").
+    no_repeat_ngram_size: int = 3
+    # 2) Penaliza suavemente repetir tokens ya emitidos. Tambien coste ~0 ms.
+    repetition_penalty: float = 1.1
+    # 3) [TUNE] Escalera de temperaturas. faster-whisper detecta el bucle por
+    #    compression_ratio y reintenta con la siguiente temperatura -- pero
+    #    solo si esto es una LISTA. Con un escalar la deteccion queda
+    #    desconectada y el bucle se devuelve tal cual.
+    #    Solo se pagan decodes extra cuando la salida ya salio repetitiva,
+    #    asi que el turno normal no cuesta nada. Escalera corta para acotar
+    #    el peor caso en CPU: 3 intentos, no los 6 del default.
+    temperatures: tuple[float, ...] = (0.0, 0.2, 0.4)
 
 
 @dataclass
