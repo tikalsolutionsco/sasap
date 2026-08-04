@@ -90,6 +90,69 @@ def resolve_device(name: str | None, want_input: bool) -> int | None:
     return elegido[0]
 
 
+def physical_name(device_name: str) -> str:
+    """Nombre del aparato, sin la API de audio ni los adornos del driver.
+
+    El mismo altavoz aparece como '[4] Altavoz (Conexant ISST Audio)' bajo MME
+    y '[10] Altavoz (Conexant ISST Audio)' bajo WASAPI, y como
+    'Altavoz (Conexant ISST Audio) [Loopback]' en PyAudioWPatch. Comparar
+    indices no detecta que son el mismo aparato; comparar este nombre si.
+    """
+    limpio = device_name.lower().replace("[loopback]", "")
+    return " ".join(limpio.split())
+
+
+def check_no_feedback_loop(cfg: AppConfig, out_dev: int | None) -> None:
+    """Impide que la salida traducida alimente a la captura loopback.
+
+    Si el TTS saliente suena por el mismo aparato que --loopback escucha, el
+    sistema se traduce a si mismo en bucle: verificado en pruebas, el ingles
+    que acababa de sintetizar volvia a entrar y salia otra vez en español.
+
+    El gate half-duplex NO cubre este caso. `gate_in` silencia la captura
+    loopback mientras suena el TTS *entrante*; el saliente es otra direccion
+    y otro gate, y ninguno de los dos vigila al otro.
+
+    En uso normal no ocurre -- la salida va al cable virtual y el loopback
+    escucha los audifonos -- pero apuntarlos al mismo sitio es un error facil
+    de cometer y hasta ahora era silencioso.
+    """
+    if cfg.routing.loopback_device is None or out_dev is None:
+        return
+
+    salida = physical_name(sd.query_devices(out_dev)["name"])
+    pedido = cfg.routing.loopback_device.strip().lower()
+
+    try:
+        import pyaudiowpatch as pyaudio
+    except ImportError:
+        return
+
+    pa = pyaudio.PyAudio()
+    try:
+        candidatos = list(pa.get_loopback_device_info_generator())
+    finally:
+        pa.terminate()
+
+    if pedido.isdigit():
+        elegido = next((c for c in candidatos if c["index"] == int(pedido)), None)
+    else:
+        elegido = next((c for c in candidatos if pedido in c["name"].lower()), None)
+    if elegido is None:
+        return  # loopback.py dara un error mas claro que el que daria yo aqui
+
+    if physical_name(elegido["name"]) == salida:
+        sys.exit(
+            f"El audio traducido saldria por '{sd.query_devices(out_dev)['name']}' y "
+            f"--loopback escucha ese MISMO aparato.\n"
+            f"El sistema se traduciria a si mismo en bucle.\n\n"
+            f"En videollamada: --output debe ser el cable virtual "
+            f"('CABLE Input') y --loopback tus audifonos.\n"
+            f"Son dispositivos distintos a proposito: uno va a Zoom, el otro "
+            f"escucha lo que Zoom te manda."
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="PoC traductor de voz ES<->EN")
     p.add_argument("--list-devices", action="store_true", help="lista los dispositivos y sale")
@@ -320,6 +383,8 @@ def main() -> None:
     if cfg.routing.mode == "call" and out_dev is None:
         print("Aviso: sin --output el audio traducido sale por tu dispositivo por")
         print("       defecto, no por el cable virtual. Zoom no lo va a escuchar.\n")
+
+    check_no_feedback_loop(cfg, out_dev)
 
     from pipeline import TranslationPipeline
 

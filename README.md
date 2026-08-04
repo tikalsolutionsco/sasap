@@ -140,6 +140,17 @@ simultáneamente, una espera en vez de competir por núcleos.
 **Sobre el eco:** mientras el TTS entrante suena, la captura loopback se
 silencia sola. Es automático.
 
+Lo que ese gate **no** cubre: si el TTS *saliente* suena por el mismo aparato
+que `--loopback` escucha, el sistema se traduce a sí mismo en bucle —
+verificado, el inglés recién sintetizado vuelve a entrar y sale otra vez en
+español. Son dos direcciones con dos gates y ninguno vigila al otro, así que
+el programa detecta esa combinación al arrancar y se niega a seguir.
+
+`--output` y `--loopback` tienen que ser aparatos distintos a propósito: uno
+va a Zoom, el otro escucha lo que Zoom te manda. La comprobación compara el
+nombre del aparato, no el índice, porque el mismo altavoz aparece con varios
+índices (uno por API de audio).
+
 ## 4. Turn-taking especulativo
 
 El endpointer clásico espera todo el silencio antes de arrancar el STT. Ese

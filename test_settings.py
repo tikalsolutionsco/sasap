@@ -98,4 +98,19 @@ settings.save(c6, destino)
 check("crea los directorios que falten", destino.exists())
 check("no deja el temporal a medias", not destino.with_suffix(".json.tmp").exists())
 
-print(f"\n{ok} comprobaciones OK")
+
+print("\n7) deteccion del bucle de realimentacion")
+import main as m
+
+# El mismo altavoz aparece bajo varias APIs y con adornos del driver. Comparar
+# indices no detecta que son el mismo aparato; physical_name() si.
+check("normaliza el sufijo de loopback",
+      m.physical_name("Altavoz (Conexant ISST Audio) [Loopback]")
+      == m.physical_name("Altavoz (Conexant ISST Audio)"))
+check("normaliza mayusculas y espacios sobrantes",
+      m.physical_name("  ALTAVOZ   (Conexant)  ") == m.physical_name("Altavoz (Conexant)"))
+check("no confunde aparatos distintos",
+      m.physical_name("LED MONITOR (Intel)") != m.physical_name("Altavoz (Conexant)"))
+
+print()
+print(f"{ok} comprobaciones OK")
