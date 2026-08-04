@@ -55,6 +55,7 @@ import numpy as np
 import sounddevice as sd
 
 from config import FRAME_MS, FRAME_SAMPLES, GLOSSARY_PATH, SAMPLE_RATE, AppConfig
+from aec import EchoCanceller
 from engines import SileroVAD, SpeechToText, TextToSpeech, Translator, Glossary
 
 log = logging.getLogger(__name__)
@@ -256,6 +257,9 @@ class DirectionEngines:
     speak_enabled: bool = True
     # Protege nombres propios y terminos tecnicos del traductor.
     glossary: Glossary | None = None
+    # Cancelador de eco. Si esta puesto, el gate de esta direccion sobra:
+    # en vez de tirar el microfono mientras suena el TTS, se le resta el eco.
+    aec: EchoCanceller | None = None
     # Stream de salida persistente. Abrir un OutputStream WASAPI cuesta
     # decenas de ms y antes ocurria DENTRO del camino critico, una vez por
     # turno. Se abre perezosamente en el primer _speak (para entonces
@@ -304,6 +308,9 @@ class TranslationPipeline:
                 gate=gate_out,
                 gate_enabled=cfg.routing.half_duplex,
                 glossary=glosario,
+                aec=EchoCanceller(block=FRAME_SAMPLES, sample_rate=SAMPLE_RATE)
+                if cfg.routing.aec_enabled
+                else None,
             )
         }
         self.endpointers: dict[str, Endpointer] = {
@@ -376,6 +383,9 @@ class TranslationPipeline:
                 if endpointer._triggered:
                     endpointer.reset()
                 continue
+
+            if eng.aec is not None:
+                frame = eng.aec.process(frame)
 
             event = endpointer.push(frame)
             if event is not None:
@@ -507,6 +517,25 @@ class TranslationPipeline:
             print(timing.as_row())
         print()
 
+    @staticmethod
+    def _a_referencia(chunk: np.ndarray, sample_rate: int) -> np.ndarray:
+        """Convierte un chunk del TTS a lo que el AEC espera: float32 a 16 kHz.
+
+        Piper sintetiza int16 a 22050 Hz y el microfono captura a 16000. El
+        cancelador compara ambas señales muestra a muestra, asi que la
+        referencia tiene que estar en la misma escala y la misma tasa o el
+        filtro no encuentra ninguna correlacion que anular.
+        """
+        x = np.asarray(chunk, dtype=np.float32).ravel() / 32768.0
+        if sample_rate == SAMPLE_RATE or len(x) == 0:
+            return x
+        n = max(1, round(len(x) * SAMPLE_RATE / sample_rate))
+        return np.interp(
+            np.linspace(0.0, 1.0, n, endpoint=False),
+            np.linspace(0.0, 1.0, len(x), endpoint=False),
+            x,
+        ).astype(np.float32)
+
     def _output_stream(self, eng: DirectionEngines) -> sd.OutputStream:
         """Devuelve el stream de salida de la direccion, abriendolo si hace
         falta. Se abre una sola vez: abrir WASAPI cuesta decenas de ms y en
@@ -630,6 +659,8 @@ class TranslationPipeline:
                         timing.total_to_audio_ms - timing.stt_wait_ms - timing.mt_ms
                     )
                     first = False
+                if eng.aec is not None:
+                    eng.aec.push_reference(self._a_referencia(chunk, eng.tts.sample_rate))
                 stream.write(chunk.reshape(-1, 1))
             # write() solo encola. Antes, el stop() por turno bloqueaba hasta
             # drenar el buffer; al reusar el stream ese drenado desaparecio y
@@ -637,6 +668,10 @@ class TranslationPipeline:
             # nuestro propio TTS entrando por el microfono. Esperar la
             # latencia del stream lo compensa.
             time.sleep(stream.latency)
+            if eng.aec is not None:
+                # Lo que quede en la cola de referencia ya no va a sonar:
+                # conservarlo desalinearia el filtro en el siguiente turno.
+                eng.aec.reset_reference()
         except Exception:
             # El stream persistente pudo quedar en mal estado (dispositivo
             # desconectado, cambio de default de Windows). Lo tiramos para
