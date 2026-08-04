@@ -78,11 +78,50 @@ python main.py --mode call --input "Micrófono" --output "CABLE Input" ^
 
 En Zoom/Meet/Teams elige **`CABLE Output`** como micrófono.
 
-### Configuración recomendada
+### Guarda tus ajustes una vez
+
+Repetir seis banderas en cada arranque es la vía rápida a probar una
+configuración distinta de la que crees. Guárdalas:
 
 ```powershell
-python main.py --mode inperson --input "Micrófono" --output "Altavoz" ^
+python main.py --save-config --mode inperson --input "Micrófono" --output "Altavoz" ^
     --model base --threads 3 --soft-silence 64 --silence 320 --vad-threshold 0.65
+```
+
+A partir de ahí basta con:
+
+```powershell
+python main.py
+```
+
+O, sin activar el entorno, **doble clic en `traslate.bat`**. Ese lanzador
+usa el `venv` del proyecto y hace pausa al final para que puedas leer el
+resumen de latencias antes de que se cierre la ventana.
+
+| Bandera | Qué hace |
+|---|---|
+| `--save-config` | guarda los ajustes actuales y sale |
+| `--show-config` | imprime los ajustes efectivos y sale |
+| `--no-config` | ignora el archivo, usa solo los valores por defecto |
+| `--config RUTA` | usa otro archivo (útil para tener varios perfiles) |
+
+Precedencia: **defaults de `config.py` < archivo guardado < banderas**. Así que
+puedes probar algo puntual sin reescribir nada:
+
+```powershell
+python main.py --model tiny          # todo lo guardado, pero con tiny
+```
+
+El archivo vive en `%APPDATA%\Traslate\config.json`, es JSON legible y se
+puede editar a mano — que es la forma de desactivar algo que guardaste
+activado, porque banderas como `--no-gate` solo apagan, no encienden. Bórralo
+para volver a los valores por defecto.
+
+Varios perfiles, con `--config`:
+
+```powershell
+python main.py --config perfiles\teams.json
+python main.py --config perfiles\presencial.json
 ```
 
 `--threads 3` importa: son 4 núcleos físicos y Whisper compite con el MT, el
@@ -205,9 +244,10 @@ python test_endpointer.py      # maquina de estados: reapertura, ruido, cortes
 python test_speculation.py     # el future se reusa; y no hay dos STT a la vez
 python test_bidirectional.py   # despacho por direccion, executor compartido
 python test_glossary.py        # marcadores, grafia, e integracion con el MT real
+python test_settings.py        # persistencia: ida y vuelta, archivos rotos, precedencia
 ```
 
-Las tres primeras no necesitan micrófono ni modelos. `test_glossary.py`
+Todas menos `test_glossary.py` corren sin micrófono ni modelos. `test_glossary.py`
 necesita los modelos para su sección 3 — y esa sección es la que importa,
 porque el bug que tenía el glosario era invisible con un traductor simulado.
 
@@ -223,4 +263,3 @@ Ver [ROADMAP.md](ROADMAP.md) para el plan y las restricciones medidas.
 - **Hipótesis parciales.** Whisper trabaja por turno cerrado.
 - **GUI.** Todo va por consola.
 - **Presencial bidireccional.** `--loopback` solo aplica a `--mode call`.
-- **Persistencia de configuración.** Todo por CLI en cada arranque.
