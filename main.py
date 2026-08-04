@@ -86,6 +86,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--silence", type=int, default=None, help="ms de silencio para el commit (hard)")
     p.add_argument("--soft-silence", type=int, default=None, help="ms de silencio para el cierre en blando")
     p.add_argument("--no-speculative", action="store_true", help="desactiva el turn-taking especulativo")
+    p.add_argument(
+        "--vad-threshold",
+        type=float,
+        default=None,
+        help="umbral del VAD, 0.0-1.0 (default 0.5). Subelo a 0.6-0.7 si el "
+        "ruido de fondo abre turnos y Whisper alucina",
+    )
+    p.add_argument(
+        "--min-speech",
+        type=int,
+        default=None,
+        help="ms de habla continua para abrir un turno (default 250). Subelo "
+        "para filtrar golpes y rafagas cortas",
+    )
     p.add_argument("--no-gate", action="store_true", help="desactiva el half-duplex")
     p.add_argument(
         "--loopback",
@@ -133,6 +147,12 @@ def main() -> None:
         cfg.vad.soft_silence_ms = args.soft_silence
     if args.no_speculative:
         cfg.vad.speculative = False
+    if args.vad_threshold is not None:
+        if not 0.0 <= args.vad_threshold <= 1.0:
+            sys.exit(f"--vad-threshold debe estar entre 0.0 y 1.0 (diste {args.vad_threshold}).")
+        cfg.vad.threshold = args.vad_threshold
+    if args.min_speech is not None:
+        cfg.vad.min_speech_ms = args.min_speech
 
     if cfg.vad.soft_silence_ms >= cfg.vad.hard_silence_ms:
         sys.exit(

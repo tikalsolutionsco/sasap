@@ -101,7 +101,12 @@ class SpeechToText:
             audio,
             language=self.cfg.language,
             beam_size=self.cfg.beam_size,
-            temperature=0.0,
+            # LISTA, no escalar: faster-whisper solo activa la deteccion de
+            # bucles repetitivos (compression_ratio_threshold) si tiene a que
+            # temperatura reintentar. Ver STTConfig.temperatures.
+            temperature=list(self.cfg.temperatures),
+            no_repeat_ngram_size=self.cfg.no_repeat_ngram_size,
+            repetition_penalty=self.cfg.repetition_penalty,
             # Critico con audio segmentado por VAD: si lo dejas activado,
             # Whisper entra en bucles de alucinacion repitiendo la frase previa.
             condition_on_previous_text=False,

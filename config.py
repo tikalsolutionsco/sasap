@@ -78,6 +78,27 @@ class STTConfig:
     # Carpeta de cache de faster-whisper. None = cache global de HuggingFace.
     download_root: Path | None = None
 
+    # --- Anti-alucinacion ---------------------------------------------------
+    # Whisper entra en bucles repitiendo una palabra cuando le llega audio sin
+    # voz clara (ruido de fondo, ventilador, musica). Tres defensas, de mas
+    # barata a mas cara:
+    #
+    # 1) [TUNE] Prohibe repetir n-gramas dentro de una misma transcripcion.
+    #    Corta el bucle durante el decode, sin reintentos: coste ~0 ms.
+    #    3 es seguro para habla natural; 2 empieza a romper repeticiones
+    #    legitimas ("no, no, no").
+    no_repeat_ngram_size: int = 3
+    # 2) Penaliza suavemente repetir tokens ya emitidos. Tambien coste ~0 ms.
+    repetition_penalty: float = 1.1
+    # 3) [TUNE] Escalera de temperaturas. faster-whisper detecta el bucle por
+    #    compression_ratio y reintenta con la siguiente temperatura -- pero
+    #    solo si esto es una LISTA. Con un escalar la deteccion queda
+    #    desconectada y el bucle se devuelve tal cual.
+    #    Solo se pagan decodes extra cuando la salida ya salio repetitiva,
+    #    asi que el turno normal no cuesta nada. Escalera corta para acotar
+    #    el peor caso en CPU: 3 intentos, no los 6 del default.
+    temperatures: tuple[float, ...] = (0.0, 0.2, 0.4)
+
 
 @dataclass
 class MTConfig:
