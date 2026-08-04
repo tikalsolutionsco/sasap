@@ -6,7 +6,7 @@ import numpy as np
 sys.modules['sounddevice'] = types.ModuleType('sounddevice')
 eng = types.ModuleType('engines')
 eng.SileroVAD = eng.SpeechToText = eng.TextToSpeech = eng.Translator = object
-eng.LLMPostProcessor = object
+eng.Glossary = object
 sys.modules['engines'] = eng
 spec = importlib.util.spec_from_file_location('pl', 'pipeline.py')
 pl = importlib.util.module_from_spec(spec); sys.modules['pl'] = pl

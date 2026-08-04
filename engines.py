@@ -8,6 +8,8 @@ Torch solo hace falta una vez, durante setup_models.py, para convertir Opus-MT.
 from __future__ import annotations
 
 import logging
+import re
+from pathlib import Path
 from typing import Iterator
 
 import numpy as np
@@ -213,50 +215,126 @@ class Translator:
         return self.tokenizer.decode(out_ids, skip_special_tokens=True).strip()
 
 
-class LLMPostProcessor:
-    """Post-procesa la traducción con glosario de placeholders (casi 0 ms)."""
+class Glossary:
+    """Impide que el MT traduzca nombres propios y terminos tecnicos.
 
-    def __init__(
-        self,
-        model: str = "unused",
-        base_url: str = "unused",
-        glossary: list[str] | None = None,
-        timeout: float = 10.0,
-    ) -> None:
-        import re
-        self.glossary = glossary or [
-            "spfx", "sharepoint framework", "react", "javascript", "typescript",
-            "html", "css", "node", "npm", "webpack", "api", "rest", "graphql",
-            "azure", "microsoft", "office", "teams", "outlook", "powerpoint",
-            "word", "excel", "onedrive", "sharepoint", "fabric", "copilot",
-        ]
-        # Ordenar por longitud descendente para coincidir primero los más largos
-        self.glossary.sort(key=len, reverse=True)
-        self._pattern = re.compile(
-            r"\b(" + "|".join(map(re.escape, self.glossary)) + r")\b",
-            re.IGNORECASE,
+    Sin esto, Opus-MT convierte "SharePoint Framework" en "marco de
+    SharePoint". El termino se sustituye por un marcador antes de traducir
+    y se restaura despues. Coste ~0 ms: son dos regex.
+
+    EL FORMATO DEL MARCADOR NO ES ARBITRARIO. Medido contra Opus-MT es->en:
+
+        __TERM_0__  ->  __TERM__     el indice se PIERDE
+        <<0>>       ->  -0>>         se corrompe
+        XX0XX       ->  XX0XX        intacto, tambien con varios por frase
+                                     y con indices de dos cifras
+
+    El formato anterior (__TERM_0__) perdia el indice, asi que la
+    restauracion no casaba nunca y el marcador salia literal en la
+    traduccion: el glosario no protegia, estropeaba.
+    """
+
+    PLACEHOLDER = "XX{}XX"
+    _PLACEHOLDER_RE = re.compile(r"XX(\d+)XX")
+
+    DEFAULT_TERMS = [
+        "SPFx", "SharePoint Framework", "SharePoint", "React", "JavaScript",
+        "TypeScript", "HTML", "CSS", "Node", "npm", "webpack", "API", "REST",
+        "GraphQL", "Azure", "Microsoft", "Office", "Teams", "Outlook",
+        "PowerPoint", "Word", "Excel", "OneDrive", "Fabric", "Copilot",
+    ]
+
+    def __init__(self, terms: list[str] | None = None, path=None) -> None:
+        self.replacements: dict[str, str] = {}
+        if terms is None and path is not None and Path(path).exists():
+            terms = self._load_file(Path(path))
+        source_terms = terms if terms is not None else list(self.DEFAULT_TERMS)
+
+        # Los mas largos primero: sin esto "SharePoint" casaria dentro de
+        # "SharePoint Framework" y partiria el termino compuesto.
+        self._terms = sorted({t for t in source_terms if t.strip()},
+                             key=len, reverse=True)
+        # La entrada del glosario ES la grafia correcta: "OneDrive" escrito
+        # asi en el archivo normaliza el "onedrive" que suele entregar el STT.
+        # setdefault respeta los mapeos explicitos con "=>", que tienen
+        # prioridad por ser deliberados.
+        for term in self._terms:
+            self.replacements.setdefault(term.lower(), term)
+        self._pattern = (
+            re.compile(r"\b(" + "|".join(map(re.escape, self._terms)) + r")\b",
+                       re.IGNORECASE)
+            if self._terms else None
         )
-        self._placeholder_fmt = "__TERM_{}__"
 
-    def _protect(self, text: str) -> str:
-        """Reemplaza términos del glosario por placeholders antes del MT."""
-        def repl(m):
-            idx = self.glossary.index(next(t for t in self.glossary if t.lower() == m.group(0).lower()))
-            return self._placeholder_fmt.format(idx)
-        return self._pattern.sub(repl, text)
+    def _load_file(self, path) -> list[str]:
+        """Lee un glosario de disco. Una entrada por linea:
 
-    def _restore(self, text: str) -> str:
-        """Restaura placeholders a términos originales tras el MT."""
-        for idx, term in enumerate(self.glossary):
-            text = text.replace(self._placeholder_fmt.format(idx), term)
+            SharePoint Framework        # se conserva tal cual
+            spfx => SPFx                # se normaliza a la forma de la derecha
+            # las lineas que empiezan por # son comentarios
+        """
+        terms = []
+        for raw in Path(path).read_text(encoding="utf-8").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if "=>" in line:
+                origen, destino = (p.strip() for p in line.split("=>", 1))
+                if origen and destino:
+                    terms.append(origen)
+                    self.replacements[origen.lower()] = destino
+            else:
+                terms.append(line)
+        log.info("Glosario: %d terminos desde %s", len(terms), path)
+        return terms
+
+    def protect(self, text: str) -> tuple[str, dict[int, str]]:
+        """Sustituye los terminos por marcadores.
+
+        Devuelve el texto y el mapa indice->forma final. El mapa se construye
+        por llamada, no se guarda en el objeto: dos direcciones de traduccion
+        comparten glosario y un estado compartido las cruzaria.
+        """
+        if self._pattern is None:
+            return text, {}
+        found: dict[int, str] = {}
+
+        def repl(m: re.Match) -> str:
+            original = m.group(0)
+            # Si el glosario define una forma canonica la usamos; si no,
+            # conservamos como lo dijo el hablante. El codigo anterior
+            # restauraba la entrada del glosario en minusculas, asi que
+            # "SharePoint" volvia como "sharepoint".
+            final = self.replacements.get(original.lower(), original)
+            idx = len(found)
+            found[idx] = final
+            return self.PLACEHOLDER.format(idx)
+
+        return self._pattern.sub(repl, text), found
+
+    def restore(self, text: str, found: dict[int, str]) -> str:
+        """Devuelve los terminos a su sitio.
+
+        Si el MT deformo un marcador, el indice se pierde y quedaria basura
+        visible. Antes de rendirnos barremos los marcadores que sigan en pie
+        y avisamos: mejor un log que un "XX3XX" en boca del traductor.
+        """
+        if not found:
+            return text
+        for idx, term in found.items():
+            text = text.replace(self.PLACEHOLDER.format(idx), term)
+
+        leftovers = self._PLACEHOLDER_RE.findall(text)
+        if leftovers:
+            log.warning(
+                "El MT deformo %d marcador(es) de glosario %s; los limpio. "
+                "Terminos afectados: %s",
+                len(leftovers), leftovers, list(found.values()),
+            )
+            text = self._PLACEHOLDER_RE.sub(
+                lambda m: found.get(int(m.group(1)), ""), text
+            )
         return text
-
-    def post_process(self, translation: str) -> str:
-        if not translation.strip():
-            return translation
-        # En este enfoque ligero, la protección se hace ANTES del MT en pipeline.py
-        # Aquí solo restauramos si vienen placeholders del MT
-        return self._restore(translation)
 
     def warmup(self) -> None:
         pass

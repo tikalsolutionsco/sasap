@@ -14,6 +14,12 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
 
+# Glosario de terminos que el traductor NO debe traducir (nombres de
+# producto, siglas). Opcional: si no existe se usa la lista por defecto de
+# engines.Glossary. Formato: una entrada por linea, "origen => destino" para
+# normalizar la forma, "#" para comentarios.
+GLOSSARY_PATH = BASE_DIR / "glossary.txt"
+
 # --- Audio -----------------------------------------------------------------
 # Silero VAD v5 exige exactamente 512 muestras por frame a 16 kHz.
 SAMPLE_RATE = 16_000
