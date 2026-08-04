@@ -45,6 +45,7 @@ PERSISTED: dict[str, tuple[str, ...]] = {
         "gate_margin_ms",
         "incoming_tts_enabled",
         "output_latency",
+        "aec_enabled",
     ),
     "vad": (
         "threshold",

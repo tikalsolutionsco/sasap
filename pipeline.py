@@ -55,6 +55,7 @@ import numpy as np
 import sounddevice as sd
 
 from config import FRAME_MS, FRAME_SAMPLES, GLOSSARY_PATH, SAMPLE_RATE, AppConfig
+from aec import EchoCanceller
 from engines import SileroVAD, SpeechToText, TextToSpeech, Translator, Glossary
 
 log = logging.getLogger(__name__)
@@ -256,6 +257,9 @@ class DirectionEngines:
     speak_enabled: bool = True
     # Protege nombres propios y terminos tecnicos del traductor.
     glossary: Glossary | None = None
+    # Cancelador de eco. Si esta puesto, el gate de esta direccion sobra:
+    # en vez de tirar el microfono mientras suena el TTS, se le resta el eco.
+    aec: EchoCanceller | None = None
     # Stream de salida persistente. Abrir un OutputStream WASAPI cuesta
     # decenas de ms y antes ocurria DENTRO del camino critico, una vez por
     # turno. Se abre perezosamente en el primer _speak (para entonces
@@ -264,6 +268,12 @@ class DirectionEngines:
 
 
 class TranslationPipeline:
+    # Cola opcional para una interfaz grafica. A nivel de CLASE a proposito:
+    # asi cualquier instancia la tiene aunque no pase por __init__ (los tests
+    # construyen pipelines minimos), y _emit() no necesita getattr defensivo
+    # que taparia errores de verdad.
+    ui_events: queue.Queue | None = None
+
     def __init__(self, cfg: AppConfig) -> None:
         self.cfg = cfg
         self.turn_q: queue.Queue[TurnEvent] = queue.Queue(maxsize=16)
@@ -304,6 +314,9 @@ class TranslationPipeline:
                 gate=gate_out,
                 gate_enabled=cfg.routing.half_duplex,
                 glossary=glosario,
+                aec=EchoCanceller(block=FRAME_SAMPLES, sample_rate=SAMPLE_RATE)
+                if cfg.routing.aec_enabled
+                else None,
             )
         }
         self.endpointers: dict[str, Endpointer] = {
@@ -341,6 +354,14 @@ class TranslationPipeline:
                 eng.glossary.warmup()
         print("Listo.\n")
 
+    def _emit(self, kind: str, **datos) -> None:
+        if self.ui_events is None:
+            return
+        try:
+            self.ui_events.put_nowait({"kind": kind, **datos})
+        except queue.Full:
+            pass  # la GUI va lenta; perder un refresco no importa
+
     # -- captura --------------------------------------------------------
 
     def _on_audio(self, indata, frames, time_info, status) -> None:
@@ -363,6 +384,7 @@ class TranslationPipeline:
         raw_q = self.raw_qs[direction]
         endpointer = self.endpointers[direction]
         eng = self.directions[direction]
+        contador = 0
         while not self._stop.is_set():
             try:
                 frame = raw_q.get(timeout=0.2)
@@ -376,6 +398,16 @@ class TranslationPipeline:
                 if endpointer._triggered:
                     endpointer.reset()
                 continue
+
+            if eng.aec is not None:
+                frame = eng.aec.process(frame)
+
+            # VU meter. Uno de cada 3 frames: ~10 refrescos por segundo, que
+            # el ojo ya percibe como continuo, y evita inundar la cola.
+            contador += 1
+            if contador % 3 == 0:
+                self._emit("level", direction=direction,
+                           rms=float(np.sqrt(np.mean(np.square(frame)))))
 
             event = endpointer.push(frame)
             if event is not None:
@@ -402,10 +434,11 @@ class TranslationPipeline:
                     continue
                 try:
                     self._handle_event(event, executor)
-                except Exception:
+                except Exception as exc:
                     log.exception(
                         "Fallo procesando un evento de turno (%s)", event.direction
                     )
+                    self._emit("error", text=str(exc))
         finally:
             executor.shutdown(wait=False)
 
@@ -480,6 +513,8 @@ class TranslationPipeline:
             return
         timing.source_text = source
         print(f"{eng.label_source}  {source}")
+        self._emit("source", direction=event.direction,
+                   label=eng.label_source, text=source)
 
         # Proteger terminos tecnicos ANTES del MT. El mapa vive en esta
         # llamada: no se guarda en el objeto, que es compartido entre turnos.
@@ -499,13 +534,35 @@ class TranslationPipeline:
 
         timing.target_text = target
         print(f"{eng.label_target}  {target}")
+        self._emit("target", direction=event.direction,
+                   label=eng.label_target, text=target)
 
         self._speak(event.direction, target, t_commit, timing)
 
         self.timings.append(timing)
+        self._emit("turn", timing=timing)
         if self.cfg.show_timings:
             print(timing.as_row())
         print()
+
+    @staticmethod
+    def _a_referencia(chunk: np.ndarray, sample_rate: int) -> np.ndarray:
+        """Convierte un chunk del TTS a lo que el AEC espera: float32 a 16 kHz.
+
+        Piper sintetiza int16 a 22050 Hz y el microfono captura a 16000. El
+        cancelador compara ambas señales muestra a muestra, asi que la
+        referencia tiene que estar en la misma escala y la misma tasa o el
+        filtro no encuentra ninguna correlacion que anular.
+        """
+        x = np.asarray(chunk, dtype=np.float32).ravel() / 32768.0
+        if sample_rate == SAMPLE_RATE or len(x) == 0:
+            return x
+        n = max(1, round(len(x) * SAMPLE_RATE / sample_rate))
+        return np.interp(
+            np.linspace(0.0, 1.0, n, endpoint=False),
+            np.linspace(0.0, 1.0, len(x), endpoint=False),
+            x,
+        ).astype(np.float32)
 
     def _output_stream(self, eng: DirectionEngines) -> sd.OutputStream:
         """Devuelve el stream de salida de la direccion, abriendolo si hace
@@ -618,6 +675,7 @@ class TranslationPipeline:
         if eng.gate_enabled:
             eng.gate.clear()
 
+        self._emit("status", text="Reproduciendo", busy=True)
         try:
             stream = self._output_stream(eng)
             timing.render_ms = stream.latency * 1000
@@ -630,6 +688,8 @@ class TranslationPipeline:
                         timing.total_to_audio_ms - timing.stt_wait_ms - timing.mt_ms
                     )
                     first = False
+                if eng.aec is not None:
+                    eng.aec.push_reference(self._a_referencia(chunk, eng.tts.sample_rate))
                 stream.write(chunk.reshape(-1, 1))
             # write() solo encola. Antes, el stop() por turno bloqueaba hasta
             # drenar el buffer; al reusar el stream ese drenado desaparecio y
@@ -637,6 +697,10 @@ class TranslationPipeline:
             # nuestro propio TTS entrando por el microfono. Esperar la
             # latencia del stream lo compensa.
             time.sleep(stream.latency)
+            if eng.aec is not None:
+                # Lo que quede en la cola de referencia ya no va a sonar:
+                # conservarlo desalinearia el filtro en el siguiente turno.
+                eng.aec.reset_reference()
         except Exception:
             # El stream persistente pudo quedar en mal estado (dispositivo
             # desconectado, cambio de default de Windows). Lo tiramos para
@@ -657,6 +721,7 @@ class TranslationPipeline:
                         break
                 self.endpointers[direction].reset()
                 eng.gate.set()
+            self._emit("status", text="Escuchando", busy=False)
 
     # -- ciclo de vida ------------------------------------------------------
 

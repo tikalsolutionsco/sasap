@@ -255,6 +255,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="imprime los ajustes efectivos y sal",
     )
+    p.add_argument(
+        "--aec",
+        action="store_true",
+        help="activa la cancelacion de eco y APAGA el gate half-duplex de "
+        "salida: permite hablar mientras la traduccion suena. Experimental",
+    )
+    p.add_argument(
+        "--gui",
+        action="store_true",
+        help="abre la ventana con subtitulos en vivo, niveles y latencias",
+    )
     p.add_argument("--verbose", action="store_true")
     return p
 
@@ -297,6 +308,17 @@ def main() -> None:
         cfg.vad.threshold = args.vad_threshold
     if args.min_speech is not None:
         cfg.vad.min_speech_ms = args.min_speech
+    if args.aec:
+        # El AEC sustituye al gate, no lo acompaña: con el gate puesto, el
+        # microfono se descarta mientras suena el TTS y el cancelador nunca
+        # llega a ver el eco que deberia restar.
+        cfg.routing.aec_enabled = True
+        cfg.routing.half_duplex = False
+        print("AEC activado: el gate half-duplex queda apagado y podras hablar")
+        print("mientras suena la traduccion. Es experimental -- da 22 dB de ERLE")
+        print("con eco sintetico, pero una sala real es mas dura. Si oyes que se")
+        print("traduce a si mismo, quita --aec y vuelve al gate.")
+        print()
     if args.stt_prompt:
         cfg.stt.use_prompt = cfg.stt_in.use_prompt = True
     if args.stt_backend:
@@ -408,7 +430,20 @@ def main() -> None:
 
     from pipeline import TranslationPipeline
 
-    TranslationPipeline(cfg).run(
+    pipeline = TranslationPipeline(cfg)
+
+    if args.gui:
+        import gui
+
+        gui.lanza(
+            pipeline,
+            input_device=in_dev,
+            output_device=out_dev,
+            incoming_output_device=incoming_out_dev,
+        )
+        return
+
+    pipeline.run(
         input_device=in_dev,
         output_device=out_dev,
         incoming_output_device=incoming_out_dev,

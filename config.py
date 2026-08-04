@@ -183,6 +183,17 @@ class RoutingConfig:
     # Margen extra de mute antes y despues de reproducir.
     gate_margin_ms: int = 200
 
+    # [TUNE] Cancelacion de eco acustico. Al activarla, el gate half-duplex
+    # de la direccion saliente se APAGA: ese es el proposito -- poder hablar
+    # mientras la traduccion suena, en vez de que el microfono se descarte.
+    #
+    # Desactivada por defecto. El cancelador es propio (ver aec.py: ninguna
+    # libreria de AEC compila en Windows sin toolchain de C) y da 22 dB de
+    # ERLE con eco sintetico. Una sala real, con un altavoz que satura y un
+    # camino acustico que cambia al moverte, es bastante mas dura que eso.
+    # Si al activarla oyes que se traduce a si mismo, vuelve al gate.
+    aec_enabled: bool = False
+
     # [TUNE] Latencia pedida al buffer de salida: "low" | "high".
     # Medido en este equipo, con la voz Piper a 22050 Hz:
     #     MME          high  183 ms   <- lo que se usaba por defecto
