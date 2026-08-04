@@ -1,0 +1,622 @@
+"""Orquestacion del pipeline de traduccion, potencialmente bidireccional.
+
+Direcciones:
+  "out"  ES -> EN   tu voz (microfono)                -> cable virtual / parlantes
+  "in"   EN -> ES   el otro participante (loopback)    -> subtitulos + audifonos
+
+La direccion "in" es opcional (se activa dando `routing.loopback_device`).
+Cada direccion tiene su propio Endpointer/SileroVAD -- mantienen estado
+recurrente por stream de audio, no se pueden compartir -- pero AMBAS
+direcciones comparten:
+
+  - un solo hilo de proceso (_process_loop) que atiende turn_q en el orden en
+    que llegan los eventos, sin importar de que direccion vengan
+  - un solo ThreadPoolExecutor(max_workers=1) para STT especulativo
+
+Esto evita correr dos Whisper en paralelo real cuando ambos hablan casi a la
+vez: el CPU nunca disputa mas de una inferencia STT a la vez, y el commit de
+una direccion (STT+MT+TTS) bloquea al de la otra hasta terminar -- exactamente
+igual a como ya se comportaba un solo turno antes de agregar la segunda
+direccion.
+
+TURN-TAKING ESPECULATIVO
+------------------------
+(sin cambios respecto al diseño original; Endpointer es generico y aplica
+igual a ambas direcciones)
+
+    habla ──┬── soft_silence (192 ms) ──> SPECULATIVE: arranca el STT de fondo
+            │                             el turno sigue siendo reabrible
+            ├── habla sostenida ────────> REOPEN: descarta y sigue acumulando
+            └── hard_silence (400 ms) ──> COMMIT: usa el STT ya en vuelo
+
+ECO DE LA DIRECCION ENTRANTE
+----------------------------
+Si el TTS de "in" suena por el mismo dispositivo que la captura loopback
+esta escuchando (tus audifonos), tu propia traduccion al español se
+autocapturaria como si fuera "lo que dijo el otro". `gate_in` -- un
+half-duplex igual al que ya existia para el microfono -- silencia la
+captura loopback mientras ese TTS esta sonando. A diferencia del gate del
+microfono (desactivable con --no-gate para quien usa audifonos en modo
+call), este no es una preferencia: si hay TTS entrante, el gate siempre
+esta activo.
+"""
+
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from enum import Enum
+
+import numpy as np
+import sounddevice as sd
+
+from config import FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE, AppConfig
+from engines import SileroVAD, SpeechToText, TextToSpeech, Translator, LLMPostProcessor
+
+log = logging.getLogger(__name__)
+
+
+class TurnEventKind(Enum):
+    SPECULATIVE = "speculative"
+    REOPEN = "reopen"
+    COMMIT = "commit"
+
+
+@dataclass
+class TurnEvent:
+    kind: TurnEventKind
+    turn_id: int
+    audio: np.ndarray | None = None
+    # "out" = ES->EN (mic->cable), "in" = EN->ES (loopback->audifonos).
+    # El Endpointer que genera el evento no conoce su propia direccion; quien
+    # lo pone en la cola compartida (_vad_loop) se la asigna.
+    direction: str = "out"
+
+
+@dataclass
+class TurnTiming:
+    """Latencias de un turno, medidas desde el COMMIT."""
+
+    direction: str = "out"
+    audio_seconds: float = 0.0
+    # Lo que realmente bloqueaste esperando el STT. Esto es lo que se siente.
+    stt_wait_ms: float = 0.0
+    # Lo que le costo al modelo de punta a punta. Con especulacion, parte de
+    # este tiempo transcurrio antes del commit y no lo pagaste.
+    stt_total_ms: float = 0.0
+    mt_ms: float = 0.0
+    tts_first_chunk_ms: float = 0.0
+    total_to_audio_ms: float = 0.0
+    speculative: bool = False
+    source_text: str = ""
+    target_text: str = ""
+
+    @property
+    def saved_ms(self) -> float:
+        return max(0.0, self.stt_total_ms - self.stt_wait_ms)
+
+    def as_row(self) -> str:
+        tag = f"real {self.stt_total_ms:.0f}, spec" if self.speculative else "sin spec"
+        return (
+            f"  [{self.direction}] audio {self.audio_seconds:5.2f}s | "
+            f"STT {self.stt_wait_ms:5.0f}ms ({tag}) | "
+            f"MT {self.mt_ms:4.0f} | TTS {self.tts_first_chunk_ms:4.0f} | "
+            f"TOTAL {self.total_to_audio_ms:5.0f}ms"
+        )
+
+
+class Endpointer:
+    """Maquina de estados de tres fases sobre las salidas del VAD.
+
+    Estados: IDLE -> SPEECH -> (SOFT_ENDED <-> SPEECH) -> commit -> IDLE
+
+    Generica respecto a la direccion: no sabe ni le importa si el audio que
+    procesa es "out" o "in". Quien la instancia (una por direccion) le pasa
+    su propio VAD y su propia config; el estado interno nunca se comparte
+    entre direcciones.
+    """
+
+    def __init__(self, cfg, vad: SileroVAD) -> None:
+        self.cfg = cfg
+        self.vad = vad
+        f = lambda ms: max(1, ms // FRAME_MS)  # noqa: E731
+        self.pre_roll_frames = f(cfg.pre_roll_ms)
+        self.min_speech_frames = f(cfg.min_speech_ms)
+        self.soft_frames = f(cfg.soft_silence_ms)
+        self.hard_frames = max(self.soft_frames + 1, f(cfg.hard_silence_ms))
+        self.continuation_frames = f(cfg.min_speech_continuation_ms)
+        self.min_spec_frames = f(cfg.min_speculative_ms)
+        self.max_frames = max(1, cfg.max_utterance_ms // FRAME_MS)
+        self._turn_id = 0
+        self.reset()
+
+    def reset(self) -> None:
+        self._pre_roll: list[np.ndarray] = []
+        self._buffer: list[np.ndarray] = []
+        self._speech_frames = 0
+        self._silence_frames = 0
+        self._continuation = 0
+        # Frames de habla acumulados en el turno. NO es len(self._buffer):
+        # el buffer incluye pre-roll y silencios, que inflarian la medida y
+        # dejarian pasar frases demasiado cortas al filtro de especulacion.
+        self._voiced_frames = 0
+        self._triggered = False
+        self._soft_ended = False
+        self._speculations = 0
+        self.vad.reset()
+
+    def _commit(self) -> TurnEvent:
+        audio = np.concatenate(self._buffer)
+        turn_id = self._turn_id
+        self.reset()
+        return TurnEvent(TurnEventKind.COMMIT, turn_id, audio)
+
+    def push(self, frame: np.ndarray) -> TurnEvent | None:
+        prob = self.vad(frame)
+        is_speech = prob >= self.cfg.threshold
+
+        # --- IDLE: esperando a que arranque la voz -------------------------
+        if not self._triggered:
+            self._pre_roll.append(frame)
+            if len(self._pre_roll) > self.pre_roll_frames:
+                self._pre_roll.pop(0)
+
+            if is_speech:
+                self._speech_frames += 1
+                if self._speech_frames >= self.min_speech_frames:
+                    self._triggered = True
+                    self._turn_id += 1
+                    self._buffer = list(self._pre_roll)
+                    self._pre_roll = []
+                    self._silence_frames = 0
+                    self._voiced_frames = self._speech_frames
+            else:
+                self._speech_frames = 0
+            return None
+
+        self._buffer.append(frame)
+
+        # --- Contabilidad de habla / silencio ------------------------------
+        if is_speech:
+            self._continuation += 1
+            self._voiced_frames += 1
+            if not self._soft_ended:
+                self._silence_frames = 0
+            elif self._continuation >= self.continuation_frames:
+                # Habla sostenida tras un cierre en blando: era una pausa,
+                # no el final. Reabrimos y todo lo especulado se descarta.
+                self._soft_ended = False
+                self._silence_frames = 0
+                self._continuation = 0
+                return TurnEvent(TurnEventKind.REOPEN, self._turn_id)
+            # Si es habla pero aun no sostenida, congelamos el contador de
+            # silencio: ni avanza hacia el commit ni lo reinicia.
+        else:
+            self._continuation = 0
+            self._silence_frames += 1
+
+        # --- Corte por longitud maxima -------------------------------------
+        if len(self._buffer) >= self.max_frames:
+            log.debug("Turno cortado por longitud maxima")
+            return self._commit()
+
+        # --- Cierre en blando ----------------------------------------------
+        if not self._soft_ended and self._silence_frames >= self.soft_frames:
+            self._soft_ended = True
+            worth_it = (
+                self.cfg.speculative
+                and self._voiced_frames >= self.min_spec_frames
+                and self._speculations < self.cfg.max_speculations_per_turn
+            )
+            if worth_it:
+                self._speculations += 1
+                return TurnEvent(
+                    TurnEventKind.SPECULATIVE,
+                    self._turn_id,
+                    np.concatenate(self._buffer),
+                )
+            return None
+
+        # --- Commit definitivo ----------------------------------------------
+        if self._silence_frames >= self.hard_frames:
+            return self._commit()
+
+        return None
+
+
+@dataclass
+class DirectionEngines:
+    """Motores y ruteo de una direccion de traduccion (ES->EN o EN->ES)."""
+
+    label_source: str
+    label_target: str
+    stt: SpeechToText
+    mt: Translator
+    tts: TextToSpeech | None
+    output_device: int | None
+    gate: threading.Event
+    # Si False, el gate nunca se cierra: no hay TTS propio que autocapturar.
+    gate_enabled: bool = True
+    # Si False, esta direccion solo imprime subtitulos (sin sintetizar audio).
+    speak_enabled: bool = True
+    # Post-procesador LLM opcional para corregir terminología técnica.
+    llm_post: LLMPostProcessor | None = None
+
+
+class TranslationPipeline:
+    def __init__(self, cfg: AppConfig) -> None:
+        self.cfg = cfg
+        self.turn_q: queue.Queue[TurnEvent] = queue.Queue(maxsize=16)
+        self.timings: list[TurnTiming] = []
+        self.discarded_speculations = 0
+
+        self._stop = threading.Event()
+        # (turn_id, t_start, future) de la especulacion viva por direccion.
+        self._pending: dict[str, tuple[int, float, object]] = {}
+
+        print("Cargando modelos...")
+        t0 = time.perf_counter()
+
+        gate_out = threading.Event()
+        gate_out.set()
+        self.raw_qs: dict[str, queue.Queue] = {"out": queue.Queue(maxsize=200)}
+        self.directions: dict[str, DirectionEngines] = {
+            "out": DirectionEngines(
+                label_source="ES",
+                label_target="EN",
+                stt=SpeechToText(cfg.stt),
+                mt=Translator(cfg.mt),
+                tts=TextToSpeech(cfg.tts),
+                output_device=None,  # se fija en run()
+                gate=gate_out,
+                gate_enabled=cfg.routing.half_duplex,
+                llm_post=LLMPostProcessor(),
+            )
+        }
+        self.endpointers: dict[str, Endpointer] = {
+            "out": Endpointer(cfg.vad, SileroVAD(cfg.vad, SAMPLE_RATE)),
+        }
+
+        self.incoming_enabled = cfg.routing.loopback_device is not None
+        if self.incoming_enabled:
+            gate_in = threading.Event()
+            gate_in.set()
+            self.raw_qs["in"] = queue.Queue(maxsize=200)
+            tts_in = TextToSpeech(cfg.tts_in) if cfg.routing.incoming_tts_enabled else None
+            self.directions["in"] = DirectionEngines(
+                label_source="EN",
+                label_target="ES",
+                stt=SpeechToText(cfg.stt_in),
+                mt=Translator(cfg.mt_in),
+                tts=tts_in,
+                output_device=None,  # se fija en run()
+                gate=gate_in,
+                gate_enabled=True,  # necesidad, no preferencia: ver docstring del modulo
+                speak_enabled=tts_in is not None,
+            )
+            self.endpointers["in"] = Endpointer(cfg.vad, SileroVAD(cfg.vad, SAMPLE_RATE))
+
+        print(f"Modelos cargados en {time.perf_counter() - t0:.1f}s. Calentando...")
+        for eng in self.directions.values():
+            eng.stt.warmup()
+            if eng.tts is not None:
+                eng.tts.warmup()
+            if eng.llm_post is not None:
+                eng.llm_post.warmup()
+        print("Listo.\n")
+
+    # -- captura --------------------------------------------------------
+
+    def _on_audio(self, indata, frames, time_info, status) -> None:
+        if status:
+            log.debug("Estado del stream de entrada: %s", status)
+        try:
+            self.raw_qs["out"].put_nowait(indata[:, 0].copy())
+        except queue.Full:
+            log.warning("Cola de audio (out) llena: se descarto un frame")
+
+    def _on_loopback_audio(self, frame: np.ndarray) -> None:
+        try:
+            self.raw_qs["in"].put_nowait(frame)
+        except queue.Full:
+            log.warning("Cola de audio (in) llena: se descarto un frame")
+
+    # -- hilo VAD (uno por direccion activa) -----------------------------
+
+    def _vad_loop(self, direction: str) -> None:
+        raw_q = self.raw_qs[direction]
+        endpointer = self.endpointers[direction]
+        eng = self.directions[direction]
+        while not self._stop.is_set():
+            try:
+                frame = raw_q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+
+            if eng.gate_enabled and not eng.gate.is_set():
+                # El TTS de esta direccion esta sonando: descartamos el frame
+                # y reseteamos el endpointer para no arrastrar medio eco al
+                # siguiente turno.
+                if endpointer._triggered:
+                    endpointer.reset()
+                continue
+
+            event = endpointer.push(frame)
+            if event is not None:
+                event.direction = direction
+                try:
+                    self.turn_q.put_nowait(event)
+                except queue.Full:
+                    log.warning(
+                        "Pipeline saturado (%s): se descarto un evento", direction
+                    )
+
+    # -- hilo de proceso (compartido entre direcciones) ------------------
+
+    def _process_loop(self) -> None:
+        # Un solo worker para TODAS las direcciones: en CPU no queremos dos
+        # Whisper -- de cualquier direccion -- peleando por nucleos.
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt")
+        try:
+            while not self._stop.is_set():
+                try:
+                    event = self.turn_q.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                try:
+                    self._handle_event(event, executor)
+                except Exception:
+                    log.exception(
+                        "Fallo procesando un evento de turno (%s)", event.direction
+                    )
+        finally:
+            executor.shutdown(wait=False)
+
+    def _handle_event(self, event: TurnEvent, executor: ThreadPoolExecutor) -> None:
+        if event.kind is TurnEventKind.SPECULATIVE:
+            if event.direction in self._pending:
+                return  # ya hay una especulacion en vuelo para esta direccion
+            log.debug(
+                "Especulando sobre el turno %d (%s)", event.turn_id, event.direction
+            )
+            eng = self.directions[event.direction]
+            future = executor.submit(eng.stt.transcribe, event.audio)
+            self._pending[event.direction] = (event.turn_id, time.perf_counter(), future)
+            return
+
+        if event.kind is TurnEventKind.REOPEN:
+            pending = self._pending.get(event.direction)
+            if pending is not None and pending[0] == event.turn_id:
+                log.debug(
+                    "Turno %d (%s) reabierto: descarto la especulacion",
+                    event.turn_id,
+                    event.direction,
+                )
+                pending[2].cancel()  # solo funciona si aun no arranco
+                del self._pending[event.direction]
+                self.discarded_speculations += 1
+            return
+
+        self._handle_commit(event)
+
+    def _handle_commit(self, event: TurnEvent) -> None:
+        eng = self.directions[event.direction]
+        t_commit = time.perf_counter()
+        timing = TurnTiming(
+            direction=event.direction, audio_seconds=len(event.audio) / SAMPLE_RATE
+        )
+
+        pending = self._pending.pop(event.direction, None)
+
+        if pending is not None and pending[0] == event.turn_id:
+            # El STT ya venia corriendo. Solo esperamos lo que le falte.
+            # El audio del commit trae mas silencio de cola que el especulado,
+            # pero silencio de cola no cambia la transcripcion.
+            _, t_started, future = pending
+            timing.speculative = True
+            source = future.result()
+            now = time.perf_counter()
+            timing.stt_wait_ms = (now - t_commit) * 1000
+            timing.stt_total_ms = (now - t_started) * 1000
+        else:
+            if pending is not None:
+                pending[2].cancel()
+                self.discarded_speculations += 1
+            source = eng.stt.transcribe(event.audio)
+            timing.stt_wait_ms = (time.perf_counter() - t_commit) * 1000
+            timing.stt_total_ms = timing.stt_wait_ms
+
+        if not source:
+            return
+        timing.source_text = source
+        print(f"{eng.label_source}  {source}")
+
+        # Proteger términos técnicos con placeholders ANTES del MT
+        if eng.llm_post is not None:
+            source = eng.llm_post._protect(source)
+
+        t = time.perf_counter()
+        target = eng.mt.translate(source)
+        timing.mt_ms = (time.perf_counter() - t) * 1000
+        if not target:
+            return
+
+        # Restaurar placeholders tras MT
+        if eng.llm_post is not None:
+            target = eng.llm_post.post_process(target)
+
+        timing.target_text = target
+        print(f"{eng.label_target}  {target}")
+
+        self._speak(event.direction, target, t_commit, timing)
+
+        self.timings.append(timing)
+        if self.cfg.show_timings:
+            print(timing.as_row())
+        print()
+
+    def _speak(self, direction: str, text: str, t_start: float, timing: TurnTiming) -> None:
+        """Sintetiza y reproduce en streaming, con el gate de esta direccion
+        cerrado. Si la direccion no habla (solo subtitulos), no sintetiza
+        nada y solo registra el tiempo hasta el subtitulo."""
+        eng = self.directions[direction]
+        if not eng.speak_enabled or eng.tts is None:
+            timing.total_to_audio_ms = (time.perf_counter() - t_start) * 1000
+            return
+
+        if eng.gate_enabled:
+            eng.gate.clear()
+
+        stream = sd.OutputStream(
+            samplerate=eng.tts.sample_rate,
+            channels=1,
+            dtype="int16",
+            device=eng.output_device,
+            blocksize=0,
+        )
+        try:
+            stream.start()
+            first = True
+            for chunk in eng.tts.stream(text):
+                if first:
+                    now = time.perf_counter()
+                    timing.total_to_audio_ms = (now - t_start) * 1000
+                    timing.tts_first_chunk_ms = (
+                        timing.total_to_audio_ms - timing.stt_wait_ms - timing.mt_ms
+                    )
+                    first = False
+                stream.write(chunk.reshape(-1, 1))
+        finally:
+            stream.stop()
+            stream.close()
+            if eng.gate_enabled:
+                time.sleep(self.cfg.routing.gate_margin_ms / 1000)
+                # Vacia lo que se capturo en esta direccion durante la
+                # reproduccion (mic para "out", loopback para "in").
+                raw_q = self.raw_qs[direction]
+                while not raw_q.empty():
+                    try:
+                        raw_q.get_nowait()
+                    except queue.Empty:
+                        break
+                self.endpointers[direction].reset()
+                eng.gate.set()
+
+    # -- ciclo de vida ------------------------------------------------------
+
+    def run(
+        self,
+        input_device=None,
+        output_device=None,
+        incoming_output_device=None,
+    ) -> None:
+        self.directions["out"].output_device = output_device
+        if "in" in self.directions:
+            self.directions["in"].output_device = incoming_output_device
+
+        threads = [
+            threading.Thread(
+                target=self._vad_loop, args=("out",), name="vad-out", daemon=True
+            ),
+            threading.Thread(target=self._process_loop, name="proc", daemon=True),
+        ]
+
+        loopback = None
+        if self.incoming_enabled:
+            from loopback import LoopbackCapture
+
+            loopback = LoopbackCapture(
+                self.cfg.routing.loopback_device,
+                FRAME_SAMPLES,
+                SAMPLE_RATE,
+                on_frame=self._on_loopback_audio,
+            )
+            threads.append(
+                threading.Thread(
+                    target=self._vad_loop, args=("in",), name="vad-in", daemon=True
+                )
+            )
+
+        for t in threads:
+            t.start()
+        if loopback is not None:
+            loopback.start()
+
+        with sd.InputStream(
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype="float32",
+            blocksize=FRAME_SAMPLES,
+            device=input_device,
+            callback=self._on_audio,
+        ):
+            mode = "especulativo" if self.cfg.vad.speculative else "clasico"
+            extra = " + EN->ES (loopback)" if self.incoming_enabled else ""
+            print(f"Escuchando en modo {mode}{extra}. Habla en español. Ctrl+C para salir.\n")
+            try:
+                while not self._stop.is_set():
+                    time.sleep(0.2)
+            except KeyboardInterrupt:
+                pass
+
+        self._stop.set()
+        if loopback is not None:
+            loopback.stop()
+        for t in threads:
+            t.join(timeout=1.0)
+        self.print_summary()
+
+    def print_summary(self) -> None:
+        if not self.timings:
+            print("\nNo se proceso ningun turno.")
+            return
+
+        present = sorted({t.direction for t in self.timings})
+        labels = {"out": "ES->EN", "in": "EN->ES"}
+        for direction in present:
+            rows = [t for t in self.timings if t.direction == direction]
+            print(f"\n--- Resumen {labels.get(direction, direction)} sobre {len(rows)} turnos ---")
+            self._print_stats(rows)
+
+        if len(present) > 1:
+            print(f"\n--- Resumen combinado sobre {len(self.timings)} turnos ---")
+            self._print_stats(self.timings)
+            print(f"\n  Especulaciones descartadas (todas las direcciones): {self.discarded_speculations}")
+
+        print(
+            f"\n  TOTAL = desde el commit del turno hasta el primer audio (o hasta\n"
+            "  el subtitulo, si esa direccion no sintetiza voz). Sumale los "
+            f"{self.cfg.vad.hard_silence_ms} ms de silencio que el VAD espera\n"
+            "  para confirmar el fin de frase."
+        )
+
+    def _print_stats(self, rows: list[TurnTiming]) -> None:
+        n = len(rows)
+
+        def avg(attr: str) -> float:
+            return sum(getattr(t, attr) for t in rows) / n
+
+        def p90(attr: str) -> float:
+            vals = sorted(getattr(t, attr) for t in rows)
+            return vals[min(int(0.9 * n), n - 1)]
+
+        hits = sum(1 for t in rows if t.speculative)
+
+        for label, attr in (
+            ("STT esperado", "stt_wait_ms"),
+            ("STT real    ", "stt_total_ms"),
+            ("MT          ", "mt_ms"),
+            ("TTS         ", "tts_first_chunk_ms"),
+            ("TOTAL       ", "total_to_audio_ms"),
+        ):
+            print(f"  {label}  media {avg(attr):6.0f} ms   p90 {p90(attr):6.0f} ms")
+
+        if self.cfg.vad.speculative:
+            print(
+                f"  Especulacion util en {hits}/{n} turnos "
+                f"({100 * hits / n:.0f}%), ahorro medio {avg('saved_ms'):.0f} ms"
+            )

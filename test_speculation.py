@@ -1,0 +1,89 @@
+"""Integracion del hilo de proceso: la especulacion debe ahorrar tiempo real."""
+import sys, types, importlib.util, time
+from concurrent.futures import ThreadPoolExecutor
+import numpy as np
+
+sys.modules['sounddevice'] = types.ModuleType('sounddevice')
+eng = types.ModuleType('engines')
+eng.SileroVAD = eng.SpeechToText = eng.TextToSpeech = eng.Translator = object
+sys.modules['engines'] = eng
+spec = importlib.util.spec_from_file_location('pl', 'pipeline.py')
+pl = importlib.util.module_from_spec(spec); sys.modules['pl'] = pl
+spec.loader.exec_module(pl)
+K = pl.TurnEventKind
+
+STT_MS = 600   # coste simulado del modelo
+GAP_MS = 208   # ventaja soft->hard (400-192)
+
+class FakeSTT:
+    calls = 0
+    def transcribe(self, audio):
+        FakeSTT.calls += 1
+        time.sleep(STT_MS / 1000)
+        return "hola que tal"
+
+class Pipe(pl.TranslationPipeline):
+    def __init__(self):
+        from config import AppConfig
+        self.cfg = AppConfig()
+        self.timings = []; self.discarded_speculations = 0
+        self._pending = {}
+        eng = pl.DirectionEngines(
+            label_source="ES", label_target="EN",
+            stt=FakeSTT(),
+            mt=types.SimpleNamespace(translate=lambda t: "hello how are you"),
+            tts=None, output_device=None,
+            gate=types.SimpleNamespace(),
+        )
+        self.directions = {"out": eng}
+        self.spoke = []
+    def _speak(self, direction, text, t_start, timing):
+        timing.total_to_audio_ms = (time.perf_counter() - t_start) * 1000
+        self.spoke.append(text)
+
+audio = np.zeros(16000 * 2, dtype=np.float32)
+ex = ThreadPoolExecutor(max_workers=1)
+
+print("A) con especulacion")
+p = Pipe(); FakeSTT.calls = 0
+p._handle_event(pl.TurnEvent(K.SPECULATIVE, 1, audio), ex)
+time.sleep(GAP_MS / 1000)                       # transcurre la ventana soft->hard
+p._handle_event(pl.TurnEvent(K.COMMIT, 1, audio), ex)
+t = p.timings[0]
+print(f"   STT esperado {t.stt_wait_ms:.0f} ms | real {t.stt_total_ms:.0f} ms | ahorro {t.saved_ms:.0f} ms")
+assert t.speculative, "no reuso la especulacion"
+assert t.stt_wait_ms < STT_MS * 0.75, f"no ahorro nada: {t.stt_wait_ms:.0f} ms"
+assert abs(t.saved_ms - GAP_MS) < 80, f"ahorro fuera de rango: {t.saved_ms:.0f}"
+assert FakeSTT.calls == 1, f"corrio el STT {FakeSTT.calls} veces"
+print("   PASS  reusa el future y ahorra ~la ventana completa")
+
+print("\nB) sin especulacion (baseline)")
+p2 = Pipe(); FakeSTT.calls = 0
+p2._handle_event(pl.TurnEvent(K.COMMIT, 2, audio), ex)
+t2 = p2.timings[0]
+print(f"   STT esperado {t2.stt_wait_ms:.0f} ms | real {t2.stt_total_ms:.0f} ms")
+assert not t2.speculative
+assert t2.stt_wait_ms > STT_MS * 0.9
+print("   PASS  el baseline paga el STT completo")
+
+print(f"\n   ganancia medida: {t2.stt_wait_ms - t.stt_wait_ms:.0f} ms")
+
+print("\nC) reapertura: la especulacion se descarta y se re-transcribe")
+p3 = Pipe(); FakeSTT.calls = 0
+p3._handle_event(pl.TurnEvent(K.SPECULATIVE, 3, audio), ex)
+p3._handle_event(pl.TurnEvent(K.REOPEN, 3), ex)
+assert "out" not in p3._pending, "quedo una especulacion viva tras la reapertura"
+assert p3.discarded_speculations == 1
+p3._handle_event(pl.TurnEvent(K.COMMIT, 3, audio), ex)
+assert not p3.timings[0].speculative, "reuso una especulacion invalidada"
+print(f"   PASS  descarta y re-transcribe (STT llamado {FakeSTT.calls} veces)")
+
+print("\nD) especulacion de un turno viejo no contamina el siguiente")
+p4 = Pipe(); FakeSTT.calls = 0
+p4._handle_event(pl.TurnEvent(K.SPECULATIVE, 4, audio), ex)
+p4._handle_event(pl.TurnEvent(K.COMMIT, 5, audio), ex)   # turn_id distinto
+assert not p4.timings[0].speculative, "uso la transcripcion de otro turno"
+print("   PASS  el turn_id protege contra cruces")
+
+ex.shutdown(wait=False)
+print("\nIntegracion OK")

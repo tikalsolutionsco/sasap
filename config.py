@@ -1,0 +1,160 @@
+"""Configuracion central del PoC de traduccion de voz ES<->EN.
+
+La direccion "out" (ES->EN, tu voz) esta siempre activa. La direccion "in"
+(EN->ES, el otro participante via loopback) es opcional y se activa dando
+`routing.loopback_device`.
+
+Todos los valores estan pensados para Windows sobre CPU. Los que mas impacto
+tienen en la latencia estan marcados con [TUNE].
+"""
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+MODELS_DIR = BASE_DIR / "models"
+
+# --- Audio -----------------------------------------------------------------
+# Silero VAD v5 exige exactamente 512 muestras por frame a 16 kHz.
+SAMPLE_RATE = 16_000
+FRAME_SAMPLES = 512
+FRAME_MS = FRAME_SAMPLES * 1000 // SAMPLE_RATE  # 32 ms
+
+
+@dataclass
+class VADConfig:
+    model_path: Path = MODELS_DIR / "silero_vad.onnx"
+    # [TUNE] Subelo si el ruido de fondo dispara falsos positivos.
+    threshold: float = 0.5
+    # Descarta rafagas cortas (toses, golpes de teclado).
+    min_speech_ms: int = 250
+    # Corta a la fuerza para que Whisper no reciba audio interminable.
+    max_utterance_ms: int = 8_000
+    # Audio capturado ANTES de que el VAD dispare, para no comerte la primera
+    # silaba. Sin esto "Hola" se convierte en "ola".
+    pre_roll_ms: int = 300
+
+    # --- Turn-taking especulativo -----------------------------------------
+    # En vez de esperar el silencio completo para arrancar el STT, cerramos el
+    # turno "en blando" mucho antes y lanzamos la transcripcion de fondo. Si
+    # resultaste estar solo tomando aire, reabrimos el turno y descartamos.
+    speculative: bool = True
+
+    # [TUNE] Cierre en blando -> arranca el STT especulativo.
+    # La referencia de HF usa 64 ms, pero ellos tienen GPU: cada especulacion
+    # fallida les sale gratis. En CPU una especulacion desperdiciada te roba
+    # nucleos, asi que 192 ms queda por encima de las pausas entre palabras
+    # y aun asi te ahorra ~200 ms.
+    soft_silence_ms: int = 192
+
+    # [TUNE] Commit definitivo. Este es el silencio que realmente esperas.
+    hard_silence_ms: int = 400
+
+    # Habla sostenida necesaria para reabrir un turno cerrado en blando.
+    # Sin esto, cualquier chasquido reabre el turno.
+    min_speech_continuation_ms: int = 192
+
+    # No especules sobre fragmentos cortos: el STT costaria mas de lo que
+    # ahorra y la probabilidad de reapertura es alta.
+    min_speculative_ms: int = 700
+
+    # Tope de especulaciones por turno. Acota el desperdicio de CPU cuando
+    # hablas entrecortado.
+    max_speculations_per_turn: int = 2
+
+
+@dataclass
+class STTConfig:
+    # [TUNE] tiny | base | small. En CPU arranca con base.
+    model_size: str = "base"
+    compute_type: str = "int8"
+    # [TUNE] Deja 2 nucleos libres para el resto del pipeline.
+    cpu_threads: int = 4
+    # beam_size=1 (greedy) es ~2x mas rapido que 5 con un costo bajo de WER.
+    beam_size: int = 1
+    language: str = "es"
+    # Carpeta de cache de faster-whisper. None = cache global de HuggingFace.
+    download_root: Path | None = None
+
+
+@dataclass
+class MTConfig:
+    model_dir: Path = MODELS_DIR / "opus-mt-es-en-ct2"
+    intra_threads: int = 2
+    beam_size: int = 1
+    max_input_length: int = 512
+
+
+@dataclass
+class TTSConfig:
+    onnx_path: Path = MODELS_DIR / "piper" / "en_US-lessac-medium.onnx"
+    config_path: Path = MODELS_DIR / "piper" / "en_US-lessac-medium.onnx.json"
+    # [TUNE] 1.0 = velocidad natural. Valores <1 aceleran el habla y recortan
+    # el tiempo total del turno, a costa de naturalidad.
+    length_scale: float | None = None
+
+
+@dataclass
+class RoutingConfig:
+    """Como entra y sale el audio.
+
+    modo 'call'     -> el TTS va al cable virtual (VB-CABLE) y de ahi a Zoom.
+    modo 'inperson' -> el TTS va a los parlantes fisicos, para que tu
+                       interlocutor lo escuche directamente.
+    """
+
+    mode: str = "call"
+    # Subcadena del nombre del dispositivo. None = dispositivo por defecto.
+    # Corre `python main.py --list-devices` para ver los nombres exactos.
+    input_device: str | None = None
+    output_device: str | None = None
+    # Half-duplex: silencia el microfono mientras el TTS suena. En modo
+    # 'inperson' es OBLIGATORIO o entras en bucle de eco. En 'call' con
+    # audifonos puedes desactivarlo.
+    half_duplex: bool = True
+    # Margen extra de mute antes y despues de reproducir.
+    gate_margin_ms: int = 200
+
+    # --- Direccion entrante EN->ES (opcional, solo modo 'call') -----------
+    # Indice o subcadena del dispositivo de captura LOOPBACK (WASAPI) donde
+    # se reproduce el audio del otro participante (ej. lo que Zoom te manda).
+    # None = la direccion entrante esta desactivada por completo.
+    loopback_device: str | None = None
+    # Indice o subcadena de donde debe sonar el TTS en español (tus
+    # audifonos). None = dispositivo de salida por defecto del sistema.
+    incoming_output_device: str | None = None
+    # [TUNE] Si el CPU se satura con ambos hablando casi a la vez, desactiva
+    # esto (--no-incoming-tts) y te quedas solo con subtitulos para la
+    # direccion entrante.
+    incoming_tts_enabled: bool = True
+
+
+@dataclass
+class AppConfig:
+    vad: VADConfig = field(default_factory=VADConfig)
+
+    # --- Direccion "out": ES -> EN (tu voz, mic -> cable/parlantes) --------
+    stt: STTConfig = field(default_factory=STTConfig)
+    mt: MTConfig = field(default_factory=MTConfig)
+    tts: TTSConfig = field(default_factory=TTSConfig)
+
+    # --- Direccion "in": EN -> ES (el otro participante, loopback) ---------
+    # Mismas clases que arriba, solo que apuntando al modelo/voz opuestos.
+    stt_in: STTConfig = field(default_factory=lambda: STTConfig(language="en"))
+    mt_in: MTConfig = field(
+        default_factory=lambda: MTConfig(model_dir=MODELS_DIR / "opus-mt-en-es-ct2")
+    )
+    # Voz Piper es_MX-ald-medium: calidad "medium" para paridad de latencia
+    # con la voz en ingles. Si ya no esta disponible en el repo, revisa
+    # https://huggingface.co/rhasspy/piper-voices/tree/main/es y actualiza
+    # esta ruta (y la de setup_models.py).
+    tts_in: TTSConfig = field(
+        default_factory=lambda: TTSConfig(
+            onnx_path=MODELS_DIR / "piper" / "es_MX-ald-medium.onnx",
+            config_path=MODELS_DIR / "piper" / "es_MX-ald-medium.onnx.json",
+        )
+    )
+
+    routing: RoutingConfig = field(default_factory=RoutingConfig)
+    # Imprime la tabla de latencias por turno.
+    show_timings: bool = True

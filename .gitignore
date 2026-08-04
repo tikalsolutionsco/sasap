@@ -1,0 +1,15 @@
+# Entorno virtual
+venv/
+.venv/
+
+# Modelos descargados por setup_models.py (~750 MB)
+models/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Artefactos
+files.zip
+*.part

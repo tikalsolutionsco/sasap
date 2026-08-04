@@ -1,0 +1,17 @@
+# Runtime. Ninguno de estos necesita PyTorch.
+numpy>=1.24,<3
+sounddevice>=0.4.6
+onnxruntime>=1.17
+faster-whisper>=1.0.3
+ctranslate2>=4.0
+transformers>=4.38        # solo el tokenizer de Marian
+sentencepiece>=0.2.0
+piper-tts>=1.3,<2         # 1.3+ ya no necesita piper-phonemize (no hay wheels en Windows); tu codigo soporta la API 1.3+
+
+# Solo para la direccion entrante EN->ES (--loopback). Fork de PyAudio con
+# soporte WASAPI loopback nativo en Windows.
+PyAudioWPatch>=0.2.12.7
+
+# Solo para setup_models.py (conversion de Opus-MT). Puedes desinstalarlo
+# despues de correr el setup:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
