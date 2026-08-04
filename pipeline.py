@@ -500,15 +500,51 @@ class TranslationPipeline:
         la version anterior ese costo caia en cada turno, dentro del camino
         critico que mide `tts_first_chunk_ms`."""
         if eng.stream is None:
-            eng.stream = sd.OutputStream(
-                samplerate=eng.tts.sample_rate,
-                channels=1,
-                dtype="int16",
-                device=eng.output_device,
-                blocksize=0,
-            )
+            eng.stream = self._open_stream(eng)
             eng.stream.start()
         return eng.stream
+
+    def _open_stream(self, eng: DirectionEngines) -> sd.OutputStream:
+        """Abre la salida pidiendo la menor latencia que el dispositivo acepte.
+
+        WASAPI da 25 ms donde MME da 183, pero rechaza los 22050 Hz de Piper
+        salvo que se le pida conversion automatica. Se intenta con ella y, si
+        el dispositivo no es WASAPI o la rechaza, se reintenta sin nada
+        especial: preferimos una salida algo mas lenta a no tener salida.
+        """
+        base = dict(
+            samplerate=eng.tts.sample_rate,
+            channels=1,
+            dtype="int16",
+            device=eng.output_device,
+            blocksize=0,
+            latency=self.cfg.routing.output_latency,
+        )
+        if self._is_wasapi(eng.output_device):
+            try:
+                return sd.OutputStream(
+                    **base, extra_settings=sd.WasapiSettings(auto_convert=True)
+                )
+            except Exception:
+                log.debug("WASAPI con auto_convert fallo; reintento sin el",
+                          exc_info=True)
+        try:
+            return sd.OutputStream(**base)
+        except Exception:
+            log.warning(
+                "El dispositivo rechazo latency=%r; uso la del sistema",
+                self.cfg.routing.output_latency,
+            )
+            base.pop("latency")
+            return sd.OutputStream(**base)
+
+    @staticmethod
+    def _is_wasapi(device) -> bool:
+        try:
+            idx = sd.default.device[1] if device is None else device
+            return "WASAPI" in sd.query_hostapis(sd.query_devices(idx)["hostapi"])["name"]
+        except Exception:
+            return False
 
     def _close_stream(self, eng: DirectionEngines) -> None:
         stream, eng.stream = eng.stream, None

@@ -68,11 +68,23 @@ def resolve_device(name: str | None, want_input: bool) -> int | None:
     ]
     if not matches:
         sys.exit(f"No encontre un dispositivo de {'entrada' if want_input else 'salida'} que contenga '{name}'.")
+
+    # Un mismo altavoz aparece bajo varias APIs de audio, y MME sale primero
+    # en la enumeracion. Medido en este equipo con la voz Piper: MME 183 ms
+    # de latencia de salida, WASAPI 25 ms. Coger la primera coincidencia
+    # elegia siempre la peor.
+    def api_de(i: int) -> str:
+        return sd.query_hostapis(sd.query_devices(i)["hostapi"])["name"]
+
+    preferidos = [m for m in matches if "WASAPI" in api_de(m[0])]
+    elegido = (preferidos or matches)[0]
+
     if len(matches) > 1:
-        print(f"Aviso: '{name}' coincide con {len(matches)} dispositivos, uso el primero:")
+        print(f"Aviso: '{name}' coincide con {len(matches)} dispositivos, uso [{elegido[0]}]:")
         for i, d in matches:
-            print(f"   [{i}] {d['name']}")
-    return matches[0][0]
+            marca = " <-" if i == elegido[0] else "  "
+            print(f"   [{i}] {d['name']}  [{api_de(i)}]{marca}")
+    return elegido[0]
 
 
 def build_parser() -> argparse.ArgumentParser:

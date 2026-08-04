@@ -168,6 +168,17 @@ class RoutingConfig:
     # Margen extra de mute antes y despues de reproducir.
     gate_margin_ms: int = 200
 
+    # [TUNE] Latencia pedida al buffer de salida: "low" | "high".
+    # Medido en este equipo, con la voz Piper a 22050 Hz:
+    #     MME          high  183 ms   <- lo que se usaba por defecto
+    #     MME          low    91 ms
+    #     DirectSound  low   120 ms
+    #     WASAPI       low    25 ms
+    # Es latencia REAL: el sonido sale del altavoz ese tiempo despues de que
+    # el pipeline escriba el primer chunk. Bajarla acerca el limite de
+    # underrun (cortes); si oyes chasquidos, pon "high".
+    output_latency: str = "low"
+
     # --- Direccion entrante EN->ES (opcional, solo modo 'call') -----------
     # Indice o subcadena del dispositivo de captura LOOPBACK (WASAPI) donde
     # se reproduce el audio del otro participante (ej. lo que Zoom te manda).
