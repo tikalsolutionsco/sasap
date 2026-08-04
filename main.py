@@ -8,11 +8,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
+from pathlib import Path
 
 import sounddevice as sd
 
+import settings
 from config import AppConfig
 
 
@@ -90,7 +93,12 @@ def resolve_device(name: str | None, want_input: bool) -> int | None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="PoC traductor de voz ES<->EN")
     p.add_argument("--list-devices", action="store_true", help="lista los dispositivos y sale")
-    p.add_argument("--mode", choices=["call", "inperson"], default="call")
+    p.add_argument(
+        "--mode",
+        choices=["call", "inperson"],
+        default=None,
+        help="call | inperson (default: lo guardado, o call)",
+    )
     p.add_argument("--input", dest="input_device", help="indice o nombre del microfono")
     p.add_argument("--output", dest="output_device", help="indice o nombre de la salida")
     p.add_argument("--model", default=None, help="tiny | base | small (default: base)")
@@ -152,6 +160,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="siembra el decoder del STT con los terminos de glossary.txt. "
         "Puede mejorar siglas como SPFx, pero cuesta latencia: compara con tu voz",
     )
+    p.add_argument(
+        "--save-config",
+        action="store_true",
+        help="guarda estos ajustes y sal. Los siguientes arranques no "
+        "necesitaran repetir las banderas",
+    )
+    p.add_argument(
+        "--config",
+        dest="config_path",
+        default=None,
+        help="ruta alternativa del archivo de configuracion",
+    )
+    p.add_argument(
+        "--no-config",
+        action="store_true",
+        help="ignora el archivo guardado y usa solo los valores por defecto",
+    )
+    p.add_argument(
+        "--show-config",
+        action="store_true",
+        help="imprime los ajustes efectivos y sal",
+    )
     p.add_argument("--verbose", action="store_true")
     return p
 
@@ -168,7 +198,16 @@ def main() -> None:
         return
 
     cfg = AppConfig()
-    cfg.routing.mode = args.mode
+
+    # Precedencia: defaults de config.py < archivo guardado < banderas CLI.
+    # Por eso el archivo se carga ANTES de aplicar args, y por eso las
+    # banderas con valor tienen default None: hay que poder distinguir
+    # "no la pasaste" de "la pasaste con el mismo valor que el default".
+    config_path = Path(args.config_path) if args.config_path else None
+    loaded_from = None if args.no_config else settings.load_into(cfg, config_path)
+
+    if args.mode:
+        cfg.routing.mode = args.mode
     if args.model:
         cfg.stt.model_size = args.model
     if args.threads:
@@ -216,12 +255,12 @@ def main() -> None:
 
     # En presencial el parlante realimenta el microfono siempre. Permitimos
     # apagar el gate solo en modo llamada, donde asumimos audifonos.
-    if args.no_gate and args.mode == "inperson":
+    if args.no_gate and cfg.routing.mode == "inperson":
         print("Aviso: --no-gate en modo presencial provoca bucle de eco. Lo ignoro.")
-    else:
-        cfg.routing.half_duplex = not args.no_gate
+    elif args.no_gate:
+        cfg.routing.half_duplex = False
 
-    if args.loopback and args.mode == "inperson":
+    if args.loopback and cfg.routing.mode == "inperson":
         sys.exit(
             "--loopback solo aplica al modo 'call' (necesita un segundo par "
             "STT/MT para el otro participante, capturado del audio del "
@@ -231,6 +270,31 @@ def main() -> None:
         cfg.routing.loopback_device = args.loopback
     if args.no_incoming_tts:
         cfg.routing.incoming_tts_enabled = False
+
+    # Se guarda el NOMBRE, no el indice: los indices cambian al conectar o
+    # desconectar cualquier dispositivo, y un config.json con indices dejaria
+    # de valer en cuanto enchufes unos auriculares.
+    if args.input_device:
+        cfg.routing.input_device = args.input_device
+    if args.output_device:
+        cfg.routing.output_device = args.output_device
+    if args.incoming_output_device:
+        cfg.routing.incoming_output_device = args.incoming_output_device
+
+    settings.mirror_stt(cfg)
+
+    if args.show_config:
+        origen = loaded_from or "(ninguno: valores por defecto)"
+        print(f"Archivo: {origen}")
+        print()
+        print(json.dumps(settings.to_dict(cfg), indent=2, ensure_ascii=False))
+        return
+
+    if args.save_config:
+        destino = settings.save(cfg, config_path)
+        print(f"Ajustes guardados en {destino}")
+        print("A partir de ahora basta con:  python main.py")
+        return
 
     if not cfg.vad.model_path.exists():
         sys.exit("Faltan los modelos. Corre primero:  python setup_models.py")
@@ -246,11 +310,14 @@ def main() -> None:
                 "python setup_models.py  (o usa --no-incoming-tts)"
             )
 
-    in_dev = resolve_device(args.input_device, want_input=True)
-    out_dev = resolve_device(args.output_device, want_input=False)
-    incoming_out_dev = resolve_device(args.incoming_output_device, want_input=False)
+    if loaded_from:
+        print(f"Configuracion cargada de {loaded_from}")
 
-    if args.mode == "call" and out_dev is None:
+    in_dev = resolve_device(cfg.routing.input_device, want_input=True)
+    out_dev = resolve_device(cfg.routing.output_device, want_input=False)
+    incoming_out_dev = resolve_device(cfg.routing.incoming_output_device, want_input=False)
+
+    if cfg.routing.mode == "call" and out_dev is None:
         print("Aviso: sin --output el audio traducido sale por tu dispositivo por")
         print("       defecto, no por el cable virtual. Zoom no lo va a escuchar.\n")
 
