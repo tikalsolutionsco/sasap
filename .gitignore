@@ -13,3 +13,7 @@ __pycache__/
 # Artefactos
 files.zip
 *.part
+
+# Descargas y material ajeno al proyecto (instaladores, otros repos).
+# Vive en el disco pero no pertenece a la historia de este repo.
+NEW/
