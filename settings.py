@@ -36,6 +36,8 @@ SCHEMA_VERSION = 1
 # lo que no este listado se queda en el default de config.py.
 PERSISTED: dict[str, tuple[str, ...]] = {
     "routing": (
+        "source_lang",
+        "target_lang",
         "mode",
         "input_device",
         "output_device",
@@ -135,6 +137,9 @@ def load_into(cfg: AppConfig, path: Path | None = None) -> Path | None:
         cfg.show_timings = data["show_timings"]
 
     mirror_stt(cfg)
+    # El par de idiomas guardado decide modelo y voz: hay que propagarlo antes
+    # de que nadie construya un motor con las rutas por defecto.
+    cfg.apply_languages()
     return path
 
 

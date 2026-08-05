@@ -20,6 +20,56 @@ MODELS_DIR = BASE_DIR / "models"
 # normalizar la forma, "#" para comentarios.
 GLOSSARY_PATH = BASE_DIR / "glossary.txt"
 
+# --- Idiomas ----------------------------------------------------------------
+# El par de idiomas decide tres cosas a la vez: el idioma que se le declara a
+# Whisper, que modelo Opus-MT hace falta, y que voz de Piper sintetiza. Antes
+# estaban cableados por separado en tres sitios y cambiarlos exigia editar los
+# tres sin olvidarse de ninguno.
+#
+# La clave es el codigo ISO de dos letras que usa Whisper. El valor es la ruta
+# de la voz dentro de rhasspy/piper-voices.
+PIPER_VOICES = {
+    "en": "en/en_US/lessac/medium/en_US-lessac-medium",
+    "es": "es/es_MX/ald/medium/es_MX-ald-medium",
+    "fr": "fr/fr_FR/siwis/medium/fr_FR-siwis-medium",
+    "de": "de/de_DE/thorsten/medium/de_DE-thorsten-medium",
+    "it": "it/it_IT/paola/medium/it_IT-paola-medium",
+    "pt": "pt/pt_BR/faber/medium/pt_BR-faber-medium",
+    "nl": "nl/nl_NL/mls_7432/low/nl_NL-mls_7432-low",
+    "pl": "pl/pl_PL/darkman/medium/pl_PL-darkman-medium",
+    "ru": "ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium",
+    "tr": "tr/tr_TR/dfki/medium/tr_TR-dfki-medium",
+    "zh": "zh/zh_CN/huayan/medium/zh_CN-huayan-medium",
+}
+
+
+def piper_voice_path(lang: str) -> str:
+    """Ruta de la voz dentro del repositorio de Piper."""
+    if lang not in PIPER_VOICES:
+        disponibles = ", ".join(sorted(PIPER_VOICES))
+        raise SystemExit(
+            f"No tengo voz Piper para el idioma {lang!r}.\n"
+            f"Disponibles: {disponibles}\n"
+            "Para anadir una, busca en https://huggingface.co/rhasspy/"
+            "piper-voices y agrega la ruta a PIPER_VOICES en config.py."
+        )
+    return PIPER_VOICES[lang]
+
+
+def piper_voice_name(lang: str) -> str:
+    return piper_voice_path(lang).rsplit("/", 1)[-1]
+
+
+def mt_model_dir(source: str, target: str) -> Path:
+    return MODELS_DIR / f"opus-mt-{source}-{target}-ct2"
+
+
+def hf_mt_model(source: str, target: str) -> str:
+    """Modelo de HuggingFace para el par. No todos los pares existen: los que
+    faltan suelen cubrirse via ingles (es->en->de), pero eso encadenaria dos
+    traducciones y aqui no se hace."""
+    return f"Helsinki-NLP/opus-mt-{source}-{target}"
+
 # --- Audio -----------------------------------------------------------------
 # Silero VAD v5 exige exactamente 512 muestras por frame a 16 kHz.
 SAMPLE_RATE = 16_000
@@ -189,6 +239,12 @@ class RoutingConfig:
                        interlocutor lo escuche directamente.
     """
 
+    # [TUNE] Par de idiomas. `source` es lo que hablas tu; `target`, lo que sale
+    # por el cable o los parlantes. La direccion entrante usa el par invertido.
+    # Ver PIPER_VOICES para los idiomas con voz disponible.
+    source_lang: str = "es"
+    target_lang: str = "en"
+
     mode: str = "call"
     # Subcadena del nombre del dispositivo. None = dispositivo por defecto.
     # Corre `python main.py --list-devices` para ver los nombres exactos.
@@ -266,3 +322,39 @@ class AppConfig:
     routing: RoutingConfig = field(default_factory=RoutingConfig)
     # Imprime la tabla de latencias por turno.
     show_timings: bool = True
+
+    def apply_languages(self) -> None:
+        """Propaga el par de idiomas a los motores.
+
+        Un idioma toca tres sitios: el que se le declara a Whisper, la carpeta
+        del modelo Opus-MT y la voz de Piper. Centralizarlo aqui evita el fallo
+        clasico de cambiar dos de los tres y quedarse traduciendo al idioma
+        correcto con la voz equivocada.
+
+        Idempotente: se puede llamar tras cargar la configuracion y otra vez
+        tras aplicar las banderas.
+        """
+        src = self.routing.source_lang
+        tgt = self.routing.target_lang
+        if src == tgt:
+            raise SystemExit(
+                f"El idioma de origen y el de destino son el mismo ({src!r}). "
+                "No habria nada que traducir."
+            )
+
+        self.stt.language = src
+        self.stt_in.language = tgt
+
+        self.mt.model_dir = mt_model_dir(src, tgt)
+        self.mt_in.model_dir = mt_model_dir(tgt, src)
+
+        # La direccion saliente habla en el idioma de destino; la entrante, en
+        # el de origen. Se mutan las rutas en vez de reemplazar el TTSConfig
+        # para no perder ajustes como length_scale.
+        piper = MODELS_DIR / "piper"
+        salida = piper_voice_name(tgt)
+        entrada = piper_voice_name(src)
+        self.tts.onnx_path = piper / f"{salida}.onnx"
+        self.tts.config_path = piper / f"{salida}.onnx.json"
+        self.tts_in.onnx_path = piper / f"{entrada}.onnx"
+        self.tts_in.config_path = piper / f"{entrada}.onnx.json"

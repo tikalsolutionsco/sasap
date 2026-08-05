@@ -99,6 +99,8 @@ That ceiling is reached; this avenue is exhausted.
 - **GUI** — live view with VU meters, latencies and settings
 - **Persistent config** — `python main.py` with no flags
 - **Session export** — JSONL with every turn's text and per-stage timings
+- **11 languages** — `--source` / `--target` pick the Opus-MT pair and Piper
+  voice: `en es fr de it pt nl pl ru tr zh`
 
 ![Settings](docs/img/settings.png)
 
@@ -132,6 +134,24 @@ python main.py --gui
 
 For video calls, install [VB-CABLE](https://vb-audio.com/Cable/), send output
 to `CABLE Input`, and select `CABLE Output` as your microphone in Zoom/Meet.
+
+### Other language pairs
+
+Spanish → English is the default. Any pair with an Opus-MT model and a Piper
+voice works:
+
+```powershell
+python setup_models.py --source fr --target de
+python main.py --source fr --target de
+```
+
+Available voices: `en es fr de it pt nl pl ru tr zh`. Both directions are
+downloaded, so `--loopback` works without re-running setup. To add a language,
+find its voice in [piper-voices](https://huggingface.co/rhasspy/piper-voices)
+and add the path to `PIPER_VOICES` in `config.py`.
+
+Not every pair exists in Opus-MT. Missing ones are usually covered by going
+through English, but Traslate does not chain two translations.
 
 ## Things worth knowing
 

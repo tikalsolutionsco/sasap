@@ -25,7 +25,14 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from config import MODELS_DIR, AppConfig, MTConfig, STTConfig, TTSConfig
+from config import (
+    MODELS_DIR,
+    AppConfig,
+    STTConfig,
+    hf_mt_model,
+    piper_voice_name,
+    piper_voice_path,
+)
 
 SILERO_URL = (
     "https://raw.githubusercontent.com/snakers4/silero-vad/master/"
@@ -33,14 +40,8 @@ SILERO_URL = (
 )
 
 PIPER_BASE = "https://huggingface.co/rhasspy/piper-voices/resolve/main"
-PIPER_VOICE_EN = "en/en_US/lessac/medium/en_US-lessac-medium"
-# Si esta voz ya no esta en el repo, revisa
-# https://huggingface.co/rhasspy/piper-voices/tree/main/es y ajusta esto y
-# `tts_in` en config.py.
-PIPER_VOICE_ES = "es/es_MX/ald/medium/es_MX-ald-medium"
-
-HF_MT_MODEL_ES_EN = "Helsinki-NLP/opus-mt-es-en"
-HF_MT_MODEL_EN_ES = "Helsinki-NLP/opus-mt-en-es"
+# Las voces y los modelos ya no son constantes: dependen del par de idiomas
+# elegido. Ver config.PIPER_VOICES y config.hf_mt_model().
 
 
 def download(url: str, dest: Path) -> None:
@@ -93,39 +94,42 @@ def _convert_mt(hf_model: str, model_dir: Path) -> None:
     AutoTokenizer.from_pretrained(hf_model).save_pretrained(str(model_dir))
 
 
-def setup_mt() -> None:
-    print("[3/6] Opus-MT es->en -> CTranslate2 int8")
-    _convert_mt(HF_MT_MODEL_ES_EN, MTConfig().model_dir)
+def setup_mt(source: str, target: str, n: int) -> None:
+    print(f"[{n}/6] Opus-MT {source}->{target} -> CTranslate2 int8")
+    _convert_mt(hf_mt_model(source, target), MODELS_DIR / f"opus-mt-{source}-{target}-ct2")
 
 
-def setup_mt_in() -> None:
-    print("[5/6] Opus-MT en->es -> CTranslate2 int8 (direccion entrante)")
-    _convert_mt(HF_MT_MODEL_EN_ES, AppConfig().mt_in.model_dir)
-
-
-def setup_piper() -> None:
-    print("[4/6] Voz Piper (ingles)")
-    cfg = TTSConfig()
-    download(f"{PIPER_BASE}/{PIPER_VOICE_EN}.onnx", cfg.onnx_path)
-    download(f"{PIPER_BASE}/{PIPER_VOICE_EN}.onnx.json", cfg.config_path)
-
-
-def setup_piper_in() -> None:
-    print("[6/6] Voz Piper (español, direccion entrante)")
-    cfg = AppConfig().tts_in
-    download(f"{PIPER_BASE}/{PIPER_VOICE_ES}.onnx", cfg.onnx_path)
-    download(f"{PIPER_BASE}/{PIPER_VOICE_ES}.onnx.json", cfg.config_path)
+def setup_piper(lang: str, n: int) -> None:
+    nombre = piper_voice_name(lang)
+    print(f"[{n}/6] Voz Piper ({lang}: {nombre})")
+    destino = MODELS_DIR / "piper"
+    download(f"{PIPER_BASE}/{piper_voice_path(lang)}.onnx", destino / f"{nombre}.onnx")
+    download(f"{PIPER_BASE}/{piper_voice_path(lang)}.onnx.json",
+             destino / f"{nombre}.onnx.json")
 
 
 def main() -> None:
+    import argparse
+
+    p = argparse.ArgumentParser(
+        description="Descarga los modelos del par de idiomas elegido"
+    )
+    p.add_argument("--source", default="es", help="idioma que hablas (default: es)")
+    p.add_argument("--target", default="en", help="idioma destino (default: en)")
+    args = p.parse_args()
+    src, tgt = args.source.lower(), args.target.lower()
+
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     setup_vad()
     setup_whisper()
-    setup_mt()
-    setup_piper()
-    setup_mt_in()
-    setup_piper_in()
-    print("\nTodo listo. Corre:  python main.py --list-devices")
+    # Se descargan AMBOS sentidos: la direccion entrante (--loopback) usa el
+    # par invertido, y son pocos MB extra frente a tener que volver a correr
+    # esto mas adelante.
+    setup_mt(src, tgt, 3)
+    setup_piper(tgt, 4)
+    setup_mt(tgt, src, 5)
+    setup_piper(src, 6)
+    print(f"\nTodo listo para {src}->{tgt}. Corre:  python main.py --list-devices")
 
 
 if __name__ == "__main__":

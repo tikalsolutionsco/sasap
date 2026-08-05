@@ -272,6 +272,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="muestra traduccion provisional mientras hablas (solo subtitulos, "
         "nunca voz). Puede retrasar el turno final: comparte el worker de STT",
     )
+    p.add_argument(
+        "--source",
+        default=None,
+        help="idioma que hablas tu (es, en, fr, de, it, pt, ...). Default: es",
+    )
+    p.add_argument(
+        "--target",
+        default=None,
+        help="idioma al que se traduce. Default: en",
+    )
     p.add_argument("--verbose", action="store_true")
     return p
 
@@ -314,6 +324,14 @@ def main() -> None:
         cfg.vad.threshold = args.vad_threshold
     if args.min_speech is not None:
         cfg.vad.min_speech_ms = args.min_speech
+    if args.source:
+        cfg.routing.source_lang = args.source.lower()
+    if args.target:
+        cfg.routing.target_lang = args.target.lower()
+    # Despues de las banderas y del archivo: el par de idiomas decide el modelo
+    # de traduccion y la voz, y ambos pueden venir de cualquiera de los dos.
+    cfg.apply_languages()
+
     if args.partials:
         cfg.vad.partials = True
     if args.aec:
@@ -401,6 +419,16 @@ def main() -> None:
 
     if not cfg.vad.model_path.exists():
         sys.exit("Faltan los modelos. Corre primero:  python setup_models.py")
+
+    par = f"{cfg.routing.source_lang}->{cfg.routing.target_lang}"
+    receta = (
+        f"  python setup_models.py --source {cfg.routing.source_lang}"
+        f" --target {cfg.routing.target_lang}"
+    )
+    if not (cfg.mt.model_dir / "model.bin").exists():
+        sys.exit(f"Falta el modelo de traduccion {par}.\n{receta}")
+    if not cfg.tts.onnx_path.exists():
+        sys.exit(f"Falta la voz de {cfg.routing.target_lang}.\n{receta}")
 
     if cfg.routing.loopback_device is not None:
         if not (cfg.mt_in.model_dir / "model.bin").exists():
