@@ -483,7 +483,20 @@ class LiveView(tk.Tk):
     def _maneja(self, ev: dict) -> None:
         kind = ev.get("kind")
         if kind == "level":
-            (self.vu_in if ev["direction"] == "in" else self.vu_out).set(ev["rms"])
+            vu = self.vu_in if ev["direction"] == "in" else self.vu_out
+            vu.set(ev["rms"])
+            # Gris mientras el gate esta cerrado: el medidor sigue moviendose
+            # con tu voz, pero ese audio NO se esta grabando. Sin la señal de
+            # color, ver la barra subir invita a pensar que si.
+            vu.itemconfigure(vu._barra,
+                             fill=TENUE if ev.get("muted") else vu.color)
+        elif kind == "muted_speech":
+            self.provisional.config(
+                text="⚠  Estás hablando mientras suena la traducción: ese audio "
+                     "se descarta. Activa la cancelación de eco en Ajustes.",
+                fg=ROJO)
+            # Se limpia sola: es un aviso, no un estado permanente.
+            self.after(4000, lambda: self.provisional.config(text="", fg=AMBAR))
         elif kind == "status":
             self.estado.config(text=ev["text"],
                                fg=AMBAR if ev.get("busy") else VERDE)

@@ -55,6 +55,14 @@ import numpy as np
 import sounddevice as sd
 
 from config import FRAME_MS, FRAME_SAMPLES, GLOSSARY_PATH, SAMPLE_RATE, AppConfig
+
+# Nivel a partir del cual consideramos que hay voz en un frame descartado.
+# No hace falta el VAD: solo queremos saber si el microfono captaba algo
+# mientras el gate estaba cerrado, y un RMS basta para eso.
+SILENCIO_RMS = 0.02
+# Frames seguidos con nivel antes de avisar. 6 x 32 ms ~ 200 ms: por debajo
+# de eso es un ruido, no alguien hablando.
+FRAMES_PARA_AVISAR = 6
 from aec import EchoCanceller
 from engines import SileroVAD, SpeechToText, TextToSpeech, Translator, Glossary
 
@@ -298,6 +306,8 @@ class TranslationPipeline:
         self.turn_q: queue.Queue[TurnEvent] = queue.Queue(maxsize=16)
         self.timings: list[TurnTiming] = []
         self.discarded_speculations = 0
+        # Veces que el usuario hablo con el gate cerrado y se perdio.
+        self.habla_perdida = 0
 
         self._stop = threading.Event()
         # (turn_id, t_start, future) de la especulacion viva por direccion.
@@ -407,6 +417,7 @@ class TranslationPipeline:
         endpointer = self.endpointers[direction]
         eng = self.directions[direction]
         contador = 0
+        frames_perdidos = 0
         while not self._stop.is_set():
             try:
                 frame = raw_q.get(timeout=0.2)
@@ -417,9 +428,29 @@ class TranslationPipeline:
                 # El TTS de esta direccion esta sonando: descartamos el frame
                 # y reseteamos el endpointer para no arrastrar medio eco al
                 # siguiente turno.
+                #
+                # Esto SIGNIFICA PERDER LO QUE SE DIGA MIENTRAS SUENA LA
+                # TRADUCCION, y esa perdida era invisible: el usuario hablaba,
+                # no salia nada, y nada explicaba por que. Medir el nivel de
+                # lo descartado cuesta un RMS por frame y permite avisar.
+                nivel = float(np.sqrt(np.mean(np.square(frame))))
+                self._emit("level", direction=direction, rms=nivel, muted=True)
+                if nivel > SILENCIO_RMS:
+                    frames_perdidos += 1
+                    if frames_perdidos == FRAMES_PARA_AVISAR:
+                        self.habla_perdida += 1
+                        self._emit("muted_speech")
+                        log.warning(
+                            "Hablaste mientras sonaba la traduccion: ese audio "
+                            "se descarta (gate half-duplex). Usa --aec para "
+                            "mantener el microfono abierto."
+                        )
+                else:
+                    frames_perdidos = 0
                 if endpointer._triggered:
                     endpointer.reset()
                 continue
+            frames_perdidos = 0
 
             if eng.aec is not None:
                 frame = eng.aec.process(frame)
@@ -870,6 +901,13 @@ class TranslationPipeline:
             f"{self.cfg.vad.hard_silence_ms} ms de silencio que el VAD espera\n"
             "  para confirmar el fin de frase."
         )
+        if self.habla_perdida:
+            print()
+            print(f"  AVISO: hablaste {self.habla_perdida} vez/veces mientras sonaba")
+            print("  la traduccion. Ese audio se descarto: el gate half-duplex")
+            print("  silencia el microfono mientras reproduce, para que el sistema")
+            print("  no se traduzca a si mismo.")
+            print("  Para mantener el microfono abierto:  --aec")
         self._print_video_delay()
 
     def _print_video_delay(self) -> None:
