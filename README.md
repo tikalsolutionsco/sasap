@@ -56,6 +56,21 @@ setup puedes hacer `pip uninstall torch` y el pipeline sigue corriendo.
 
 ## 3. Correr
 
+**La forma más simple: doble clic en `traslate-gui.bat`.** Abre la ventana
+usando el `venv` del proyecto, sin activar nada.
+
+Desde la terminal, los comandos de este README asumen que **activaste el
+entorno**:
+
+```powershell
+venv\Scriptsctivate
+```
+
+Sin eso, `python main.py` usa el Python del sistema y falla con
+`ModuleNotFoundError: No module named 'sounddevice'`. Si prefieres no
+activarlo, usa los lanzadores (`traslate.bat`, `traslate-gui.bat`) o la ruta
+completa: `.env\Scripts\python.exe main.py`.
+
 ```powershell
 python main.py --list-devices
 ```
@@ -118,9 +133,14 @@ se fijan al arrancar. Lo demás se guarda y se aplica al reiniciar.
 Sin configuración guardada, la ventana abre directamente en *Ajustes*: lo
 primero que hace falta es elegir por dónde escucha y por dónde habla.
 
-O, sin activar el entorno, **doble clic en `traslate.bat`**. Ese lanzador
-usa el `venv` del proyecto y hace pausa al final para que puedas leer el
-resumen de latencias antes de que se cierre la ventana.
+Los dos lanzadores, para doble clic:
+
+| Archivo | Qué abre |
+|---|---|
+| `traslate-gui.bat` | la ventana (consola minimizada detrás) |
+| `traslate.bat` | solo consola; pausa al final para leer el resumen |
+
+Ambos aceptan banderas: `traslate-gui.bat --model tiny`.
 
 | Bandera | Qué hace |
 |---|---|
