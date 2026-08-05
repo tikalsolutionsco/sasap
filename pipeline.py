@@ -62,6 +62,7 @@ log = logging.getLogger(__name__)
 
 
 class TurnEventKind(Enum):
+    PARTIAL = "partial"
     SPECULATIVE = "speculative"
     REOPEN = "reopen"
     COMMIT = "commit"
@@ -142,6 +143,7 @@ class Endpointer:
         self.hard_frames = max(self.soft_frames + 1, f(cfg.hard_silence_ms))
         self.continuation_frames = f(cfg.min_speech_continuation_ms)
         self.min_spec_frames = f(cfg.min_speculative_ms)
+        self.partial_frames = f(getattr(cfg, "partial_interval_ms", 1500))
         self.max_frames = max(1, cfg.max_utterance_ms // FRAME_MS)
         self._turn_id = 0
         self.reset()
@@ -159,6 +161,7 @@ class Endpointer:
         self._triggered = False
         self._soft_ended = False
         self._speculations = 0
+        self._voiced_en_ultimo_parcial = 0
         self.vad.reset()
 
     def _commit(self) -> TurnEvent:
@@ -210,6 +213,20 @@ class Endpointer:
         else:
             self._continuation = 0
             self._silence_frames += 1
+
+        # --- Subtitulos parciales ------------------------------------------
+        # Solo mientras el turno sigue claramente abierto. Tras el cierre en
+        # blando no se emiten: el commit esta a punto de llegar y un parcial
+        # en vuelo lo haria esperar a que termine.
+        if (
+            getattr(self.cfg, "partials", False)
+            and not self._soft_ended
+            and self._voiced_frames - self._voiced_en_ultimo_parcial >= self.partial_frames
+        ):
+            self._voiced_en_ultimo_parcial = self._voiced_frames
+            return TurnEvent(
+                TurnEventKind.PARTIAL, self._turn_id, np.concatenate(self._buffer)
+            )
 
         # --- Corte por longitud maxima -------------------------------------
         if len(self._buffer) >= self.max_frames:
@@ -273,6 +290,8 @@ class TranslationPipeline:
     # construyen pipelines minimos), y _emit() no necesita getattr defensivo
     # que taparia errores de verdad.
     ui_events: queue.Queue | None = None
+    # Igual que ui_events: a nivel de clase para que exista siempre.
+    _partial = None
 
     def __init__(self, cfg: AppConfig) -> None:
         self.cfg = cfg
@@ -283,6 +302,9 @@ class TranslationPipeline:
         self._stop = threading.Event()
         # (turn_id, t_start, future) de la especulacion viva por direccion.
         self._pending: dict[str, tuple[int, float, object]] = {}
+        # Parcial en vuelo. Uno como mucho en todo el pipeline: comparten el
+        # unico worker de STT con las especulaciones y los commits.
+        self._partial = None
 
         print("Cargando modelos...")
         t0 = time.perf_counter()
@@ -443,6 +465,10 @@ class TranslationPipeline:
             executor.shutdown(wait=False)
 
     def _handle_event(self, event: TurnEvent, executor: ThreadPoolExecutor) -> None:
+        if event.kind is TurnEventKind.PARTIAL:
+            self._handle_partial(event, executor)
+            return
+
         if event.kind is TurnEventKind.SPECULATIVE:
             if event.direction in self._pending:
                 return  # ya hay una especulacion en vuelo para esta direccion
@@ -468,6 +494,45 @@ class TranslationPipeline:
             return
 
         self._handle_commit(event, executor)
+
+    def _handle_partial(self, event: TurnEvent, executor: ThreadPoolExecutor) -> None:
+        """Texto provisional mientras el turno sigue abierto.
+
+        Se DESCARTA en vez de encolarse si el worker esta ocupado. Encolarlo
+        seria peor que no emitirlo: el commit del turno pasa por ese mismo
+        worker, asi que un parcial en cola retrasa la traduccion de verdad --
+        y el parcial que saliera ya iria por detras de lo que estas diciendo.
+
+        Nunca sintetiza voz. Un parcial se corrige con el siguiente, y oir la
+        traduccion repetirse y rectificarse a media frase es peor que esperar.
+        """
+        if self._partial is not None and not self._partial.done():
+            return
+        if event.direction in self._pending:
+            return  # hay una especulacion en vuelo; esa manda
+
+        eng = self.directions[event.direction]
+        audio = event.audio
+        turn_id = event.turn_id
+        direction = event.direction
+
+        def trabajo() -> None:
+            fuente = eng.stt.transcribe(audio)
+            if not fuente:
+                return
+            protegido, terminos = (
+                eng.glossary.protect(fuente) if eng.glossary else (fuente, {})
+            )
+            destino = eng.mt.translate(protegido)
+            if not destino:
+                return
+            if eng.glossary:
+                destino = eng.glossary.restore(destino, terminos)
+            self._emit("partial", direction=direction, turn_id=turn_id,
+                       source=fuente, target=destino)
+            print(f"·· {destino}")
+
+        self._partial = executor.submit(trabajo)
 
     def _handle_commit(self, event: TurnEvent, executor: ThreadPoolExecutor) -> None:
         eng = self.directions[event.direction]

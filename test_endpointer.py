@@ -115,4 +115,29 @@ ev, _ = run(si(5) + sp(62) + si(20), VADConfig(speculative=False))
 kinds = [k for _, k, _ in ev]
 check("solo emite COMMIT", kinds == [K.COMMIT], str(kinds))
 
+
+# 9. Subtitulos parciales
+print("")
+print("9) parciales durante habla sostenida")
+cfgp = VADConfig(partials=True, partial_interval_ms=320)  # 10 frames
+ev, _ = run(si(5) + sp(62) + si(20), cfgp)
+kinds = [k for _, k, _ in ev]
+n_par = kinds.count(K.PARTIAL)
+check("emite parciales mientras hablas", n_par >= 4, f"{n_par} parciales")
+check("el turno igual llega al commit", kinds[-1] is K.COMMIT, str(kinds[-1]))
+
+# El commit no debe competir con un parcial: tras el cierre en blando no
+# se emiten mas. Uno ahi retrasaria la traduccion de verdad.
+idx_spec = next(i for i, (_, k, _) in enumerate(ev) if k is K.SPECULATIVE)
+tras_soft = [k for _, k, _ in ev[idx_spec + 1:]]
+check("no emite parciales tras el cierre en blando",
+      K.PARTIAL not in tras_soft, str(tras_soft))
+
+print("")
+print("10) sin partials el comportamiento no cambia")
+ev, _ = run(si(5) + sp(62) + si(20), VADConfig(partials=False))
+kinds = [k for _, k, _ in ev]
+check("ningun PARTIAL", K.PARTIAL not in kinds, str(kinds))
+check("identico al de siempre", kinds == [K.SPECULATIVE, K.COMMIT], str(kinds))
+
 print(f"\n{ok} comprobaciones OK")

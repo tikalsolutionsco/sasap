@@ -216,6 +216,16 @@ class LiveView(tk.Tk):
         self.vu_in = VUMeter(niveles, color=VERDE)
         self.vu_in.grid(row=0, column=3, padx=10)
 
+        # Linea provisional: se sobreescribe con cada parcial y se vacia al
+        # cerrar el turno. Va en su propia etiqueta y NO en el transcript,
+        # porque un parcial se corrige con el siguiente: si se insertara en el
+        # texto habria que borrarlo y reescribirlo, y el usuario veria la
+        # traduccion parpadear.
+        self.provisional = tk.Label(raiz, text="", bg=FONDO, fg=AMBAR,
+                                    font=("Segoe UI", 11, "italic"),
+                                    anchor="w", justify="left", wraplength=700)
+        self.provisional.pack(fill="x", padx=6, pady=(2, 0))
+
         cuerpo = tk.Frame(raiz, bg=FONDO)
         cuerpo.pack(fill="both", expand=True, padx=4, pady=6)
         self.texto = tk.Text(cuerpo, bg=PANEL, fg=TEXTO, relief="flat",
@@ -313,6 +323,9 @@ class LiveView(tk.Tk):
         escala("Silencio para cerrar (ms)", "hard_silence_ms", 150, 800, vad.hard_silence_ms, 10)
         escala("Cierre en blando (ms)", "soft_silence_ms", 32, 400, vad.soft_silence_ms, 32)
         casilla("Turn-taking especulativo", "speculative", vad.speculative)
+        casilla("Subtítulos parciales mientras hablas", "partials", vad.partials)
+        escala("Intervalo de parciales (ms)", "partial_interval_ms",
+               800, 3000, vad.partial_interval_ms, 100)
 
         seccion("Audio")
         casilla("Cancelación de eco (experimental)", "aec_enabled", rt.aec_enabled)
@@ -406,6 +419,8 @@ class LiveView(tk.Tk):
         vad.hard_silence_ms = int(v["hard_silence_ms"])
         vad.soft_silence_ms = int(v["soft_silence_ms"])
         vad.speculative = v["speculative"]
+        vad.partials = v["partials"]
+        vad.partial_interval_ms = int(v["partial_interval_ms"])
 
         if vad.soft_silence_ms >= vad.hard_silence_ms:
             self.aviso_ajustes.config(
@@ -472,7 +487,11 @@ class LiveView(tk.Tk):
         elif kind == "status":
             self.estado.config(text=ev["text"],
                                fg=AMBAR if ev.get("busy") else VERDE)
+        elif kind == "partial":
+            self.provisional.config(text=f'··  {ev["target"]}')
         elif kind == "source":
+            # Llego el texto definitivo: el provisional ya no aporta nada.
+            self.provisional.config(text="")
             self._escribe(f'{ev["label"]}  {ev["text"]}\n', "origen")
         elif kind == "target":
             tag = "entrante" if ev["direction"] == "in" else "destino"

@@ -87,6 +87,48 @@ assert not p4.timings[0].speculative, "uso la transcripcion de otro turno"
 print("   PASS  el turn_id protege contra cruces")
 
 ex.shutdown(wait=False)
+
+# F) PARCIALES: emiten texto provisional, nunca voz, y se descartan si el
+#    worker esta ocupado (encolarlos retrasaria el commit de verdad).
+print("")
+print("F) parciales: texto provisional sin voz")
+
+import queue as _q
+
+p6 = Pipe()
+p6.ui_events = _q.Queue(maxsize=50)
+p6.directions['out'].glossary = None
+ex6 = ThreadPoolExecutor(max_workers=1)
+FakeSTT.calls = 0
+p6.spoke = []
+
+p6._handle_event(pl.TurnEvent(K.PARTIAL, 1, audio), ex6)
+p6._partial.result()
+eventos = []
+while not p6.ui_events.empty():
+    eventos.append(p6.ui_events.get_nowait())
+parciales = [e for e in eventos if e['kind'] == 'partial']
+assert len(parciales) == 1, f'esperaba 1 parcial, hubo {len(parciales)}'
+assert parciales[0]['target'] == 'hello how are you', parciales[0]
+print(f"   PASS  emite el texto provisional: {parciales[0]['target']!r}")
+assert p6.spoke == [], f'un parcial NO debe sintetizar voz: {p6.spoke}'
+print("   PASS  no sintetiza voz")
+
+# Con un parcial en vuelo, el siguiente se descarta en vez de encolarse.
+p7 = Pipe()
+p7.ui_events = _q.Queue(maxsize=50)
+p7.directions['out'].glossary = None
+ex7 = ThreadPoolExecutor(max_workers=1)
+FakeSTT.calls = 0
+p7._handle_event(pl.TurnEvent(K.PARTIAL, 1, audio), ex7)
+time.sleep(0.05)
+p7._handle_event(pl.TurnEvent(K.PARTIAL, 1, audio), ex7)
+p7._partial.result()
+time.sleep(0.05)
+assert FakeSTT.calls == 1, f'el segundo parcial debio descartarse, hubo {FakeSTT.calls} STT'
+print("   PASS  descarta el parcial si el worker esta ocupado")
+ex6.shutdown(wait=False); ex7.shutdown(wait=False)
+
 print("\nIntegracion OK")
 
 # E) REGRESION: una especulacion que YA arranco no puede solaparse con el

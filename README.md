@@ -214,7 +214,37 @@ está agotada.
 
 Desactívalo con `--no-speculative` para medir la diferencia.
 
-## 5. Glosario
+## 5. Subtítulos parciales (`--partials`)
+
+Por defecto el traductor **espera a que calles**. Whisper trabaja por turno
+cerrado: el VAD detecta el fin de frase, cierra el turno, y sólo entonces
+transcribe. Mientras hablas no sale nada.
+
+`--partials` muestra traducción provisional mientras sigues hablando:
+
+```
+··  we are going to work on the SharePoint compo      ← provisional
+ES  vamos a trabajar sobre el componente de SharePoint Framework
+EN  we are going to work on the SharePoint Framework component
+```
+
+**Sólo subtítulos, nunca voz.** Un parcial se corrige con el siguiente, y oír
+la traducción repetirse y rectificarse a media frase es peor que esperar.
+
+**No es gratis, y por eso va desactivado.** Un parcial ocupa el mismo worker
+de STT que necesita el turno final, así que si el commit llega con un parcial
+en vuelo, espera a que termine. El STT cuesta ~825 ms con `base` y ~500 ms
+con `tiny` — coste fijo, no depende de cuánto audio le des — y ése es el
+retraso máximo que puede sumar.
+
+Dos salvaguardas: si el worker está ocupado, el parcial **se descarta** en vez
+de encolarse, y **no se emiten parciales tras el cierre en blando**, cuando el
+commit ya está a punto de llegar.
+
+`partial_interval_ms` (1500 ms por defecto) **no puede bajar del coste del
+STT** o la cola crece sin límite. Con `base`, no bajes de 1000.
+
+## 6. Glosario
 
 [`glossary.txt`](glossary.txt) lista términos que el traductor **no** debe
 traducir. Una entrada por línea:
@@ -241,7 +271,7 @@ transcribió bien. Si dices *SPFx* y Whisper escribe *PFA X*, no hay nada que
 casar. Para eso está `--stt-prompt`, que siembra el decoder con estos mismos
 términos. Va desactivado por defecto: compáralo con tu voz antes de adoptarlo.
 
-## 6. Motores
+## 7. Motores
 
 | Etapa | Modelo | Runtime |
 |---|---|---|
@@ -262,7 +292,7 @@ audio cuesta lo mismo que 8 s. Ese coste fijo es el suelo del pipeline.
 recortado degrada la transcripción con micrófono real. Se deja disponible
 tras `--stt-backend whispercpp` por si cambia el hardware o el modelo.
 
-## 7. Ajustar
+## 8. Ajustar
 
 | Síntoma | Qué tocar |
 |---|---|
@@ -271,7 +301,7 @@ tras `--stt-backend whispercpp` por si cambia el hardware o el modelo.
 | Te corta a media frase | `--silence 400`, o baja `min_speech_continuation_ms` |
 | Espera demasiado al final | `--silence 250` |
 | Se dispara con ruido | `--vad-threshold 0.65`, `--min-speech 350` |
-| Whisper repite una palabra | sube `--vad-threshold`; ver §9 |
+| Whisper repite una palabra | sube `--vad-threshold`; ver §10 |
 | Se come la primera sílaba | sube `pre_roll_ms` en `config.py` |
 | Cortes o chasquidos en la voz | `output_latency = "high"` en `config.py` |
 | Siglas mal transcritas | añádelas a `glossary.txt` y prueba `--stt-prompt` |
@@ -279,7 +309,7 @@ tras `--stt-backend whispercpp` por si cambia el hardware o el modelo.
 
 En `config.py` los parámetros con más impacto están marcados `[TUNE]`.
 
-## 8. Cancelación de eco (`--aec`)
+## 9. Cancelación de eco (`--aec`)
 
 El gate half-duplex descarta el micrófono mientras suena la traducción: no
 puedes hablar encima. `--aec` lo sustituye por un cancelador que estima el
@@ -302,7 +332,7 @@ Medido sobre eco sintético (`python test_aec.py`):
 acústico que cambia al moverte, es bastante más dura que un banco sintético.
 Si al activarlo oyes que se traduce a sí mismo, quita `--aec` y vuelve al gate.
 
-## 9. Anti-alucinación
+## 10. Anti-alucinación
 
 Con ruido de fondo, Whisper entra en bucles repitiendo una palabra. Tres
 defensas, de más barata a más cara:
@@ -315,7 +345,7 @@ defensas, de más barata a más cara:
    con un escalar la detección queda desconectada. Los decodes extra solo se
    pagan cuando la salida ya salió repetitiva.
 
-## 10. Pruebas
+## 11. Pruebas
 
 ```powershell
 python test_endpointer.py      # maquina de estados: reapertura, ruido, cortes
@@ -334,9 +364,11 @@ porque el bug que tenía el glosario era invisible con un traductor simulado.
 entero, así que el código de apertura de streams no se ejecuta en ninguna
 suite. Cualquier cambio ahí hay que probarlo corriendo `main.py`.
 
-## 11. Qué NO hace todavía
+## 12. Qué NO hace todavía
 
 Ver [ROADMAP.md](ROADMAP.md) para el plan y las restricciones medidas.
 
-- **Hipótesis parciales.** Whisper trabaja por turno cerrado.
+- **Streaming real.** Los parciales re-transcriben el turno entero cada vez;
+  un streaming de verdad (emitir texto sin repetir trabajo) exige política
+  LocalAgreement-2 y un modelo pensado para ello.
 - **Presencial bidireccional.** `--loopback` solo aplica a `--mode call`.

@@ -58,6 +58,8 @@ PERSISTED: dict[str, tuple[str, ...]] = {
         "min_speech_continuation_ms",
         "min_speculative_ms",
         "max_speculations_per_turn",
+        "partials",
+        "partial_interval_ms",
     ),
     "stt": (
         "backend",

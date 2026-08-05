@@ -70,6 +70,24 @@ class VADConfig:
     # hablas entrecortado.
     max_speculations_per_turn: int = 2
 
+    # --- Subtitulos parciales ----------------------------------------------
+    # Texto provisional mientras sigues hablando, sin esperar a que cierres la
+    # frase. SOLO subtitulos: nunca se sintetizan. Un parcial se corrige con
+    # el siguiente, y oir la voz repetirse y rectificarse a media frase es
+    # peor que esperar.
+    #
+    # Desactivado por defecto porque NO es gratis: un parcial ocupa el mismo
+    # worker de STT que necesita el commit, asi que si el commit llega con un
+    # parcial en vuelo, espera a que termine. Medido, el STT cuesta ~825 ms
+    # con `base`, y ese es el retraso maximo que puede sumar al turno final.
+    partials: bool = False
+
+    # [TUNE] Cada cuanto habla acumulada se emite un parcial. NO puede ser
+    # menor que lo que tarda una transcripcion o la cola crece sin limite:
+    # el STT cuesta lo mismo (coste fijo del encoder de 30 s) sin importar
+    # cuanto audio le des. Suelo medido: ~500 ms con tiny, ~825 ms con base.
+    partial_interval_ms: int = 1500
+
 
 @dataclass
 class STTConfig:

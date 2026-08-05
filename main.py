@@ -266,6 +266,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="abre la ventana con subtitulos en vivo, niveles y latencias",
     )
+    p.add_argument(
+        "--partials",
+        action="store_true",
+        help="muestra traduccion provisional mientras hablas (solo subtitulos, "
+        "nunca voz). Puede retrasar el turno final: comparte el worker de STT",
+    )
     p.add_argument("--verbose", action="store_true")
     return p
 
@@ -308,6 +314,8 @@ def main() -> None:
         cfg.vad.threshold = args.vad_threshold
     if args.min_speech is not None:
         cfg.vad.min_speech_ms = args.min_speech
+    if args.partials:
+        cfg.vad.partials = True
     if args.aec:
         # El AEC sustituye al gate, no lo acompaña: con el gate puesto, el
         # microfono se descarta mientras suena el TTS y el cancelador nunca
