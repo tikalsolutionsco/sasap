@@ -107,8 +107,8 @@ That ceiling is reached; this avenue is exhausted.
 Python 3.10–3.12, Windows.
 
 ```powershell
-git clone https://github.com/USER/traslate.git
-cd traslate
+git clone https://github.com/tikalsolutionsco/sasap.git
+cd sasap
 python -m venv venv
 venv\Scripts\activate
 pip install -r requirements.txt
