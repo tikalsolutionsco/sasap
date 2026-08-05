@@ -437,6 +437,8 @@ def main() -> None:
 
         gui.lanza(
             pipeline,
+            config_path=config_path,
+            primera_vez=loaded_from is None,
             input_device=in_dev,
             output_device=out_dev,
             incoming_output_device=incoming_out_dev,

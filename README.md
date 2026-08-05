@@ -100,9 +100,23 @@ Con ventana en vez de consola:
 python main.py --gui
 ```
 
-Muestra los subtítulos en vivo, el nivel del micrófono y del audio remoto, y
-las latencias de cada turno. Usa `tkinter`, que viene con Python: sin
-dependencias que instalar.
+Dos pestañas:
+
+- **En vivo** — subtítulos, nivel del micrófono y del audio remoto, latencias
+  por turno y media acumulada. El botón *Exportar sesión* vuelca todo a JSONL:
+  una línea por turno, con los textos y los tiempos de cada etapa.
+- **Ajustes** — dispositivos, modelo, hilos, umbrales del VAD, AEC y gate.
+  *Guardar* escribe el mismo `config.json` que `--save-config`.
+
+Usa `tkinter`, que viene con Python: sin dependencias que instalar.
+
+Casi nada se aplica en caliente, y la pestaña lo dice en vez de fingir: el
+umbral del VAD sí (el endpointer lo lee en cada frame), pero los silencios se
+convierten a número de frames al construirlo, y el modelo y los dispositivos
+se fijan al arrancar. Lo demás se guarda y se aplica al reiniciar.
+
+Sin configuración guardada, la ventana abre directamente en *Ajustes*: lo
+primero que hace falta es elegir por dónde escucha y por dónde habla.
 
 O, sin activar el entorno, **doble clic en `traslate.bat`**. Ese lanzador
 usa el `venv` del proyecto y hace pausa al final para que puedas leer el
